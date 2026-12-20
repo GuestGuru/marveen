@@ -10,13 +10,14 @@ import {
   catalogMatchesConfigured,
   type McpListEntry,
 } from '../../mcp-list-parser.js'
-import { atomicWriteFileSync } from '../atomic-write.js'
+import { atomicWriteFileSync, writeMcpJsonFile } from '../atomic-write.js'
 import { readFileOr, AGENTS_BASE_DIR, listAgentNames , readJsonObjectForWrite } from '../agent-config.js'
 import { getMcpListCache, refreshMcpListCache, purgeFromMcpListCache } from '../mcp-list.js'
 import { readBody, json } from '../http-helpers.js'
+import { mayActAsOwner, refuseOwner } from './auth.js'
 import { getExternalProjectPaths, addExternalProjectPath, removeExternalProjectPath, getGitHubRepos, installGitHubRepo, removeGitHubRepo, updateGitHubRepo, detectRequiredEnvVars, parseRunScriptsFlag } from '../dashboard-settings.js'
 import { listSecrets, setSecret, getSecret, deleteSecret, updateSecretLabel, normalizeVaultLabel, VAULT_LABEL_MAX_LENGTH } from '../vault.js'
-import { logVaultRead, isSshPrivateKeyId, principalOf, readVaultAcl, vaultReadRefused, vaultAclMode } from '../vault-acl.js'
+import { logVaultRead, isSshPrivateKeyId, isWebLoginSecretId, principalOf, readVaultAcl, vaultReadRefused, vaultAclMode } from '../vault-acl.js'
 import {
   getBindings, addBinding, removeBinding, removeBindingsForSecret,
   syncSecret, syncAllBindings, scanMcpConfigs, unsyncBinding,
@@ -156,6 +157,56 @@ export function vaultAndBindEnvSecrets(
       )
     }
   }
+}
+
+/** AGENTCREATEPR2B-1119: the config of an MCP server already on this install, by name, looked up in the order the
+ *  assign route always used (the project's server list, ~/.claude.json, every agent's and its projects' server list,
+ *  the external project paths); null when none has it. The agent-create consumer reads it the same way. */
+export function findConnectorConfig(connectorName: string): any | null {
+  return findConnectorConfigWithSource(connectorName)?.config ?? null
+}
+
+/** findConnectorConfig with the file it came from (relative to the install, or ~/.claude.json, or the external path)
+ *  and whether an agent can write that file: an agent's projects/<p> server list and an external project's are not
+ *  behind the install-file gate (Dani #2940 n1), the install's, ~/.claude.json and agents/<n>/.mcp.json are. */
+export function findConnectorConfigWithSource(connectorName: string): { config: any; source: string; agentWritable: boolean } | null {
+  const configSources: Array<{ path: string; label: string; agentWritable: boolean }> = [
+    { path: join(PROJECT_ROOT, '.mcp.json'), label: '.mcp.json', agentWritable: false },
+    { path: join(homedir(), '.claude.json'), label: '~/.claude.json', agentWritable: false },
+  ]
+  for (const agentName of listAgentNames()) {
+    configSources.push({ path: join(AGENTS_BASE_DIR, agentName, '.mcp.json'), label: `agents/${agentName}/.mcp.json`, agentWritable: false })
+    const projectsDir = join(AGENTS_BASE_DIR, agentName, 'projects')
+    if (existsSync(projectsDir)) {
+      try {
+        for (const proj of readdirSync(projectsDir)) {
+          if (statSync(join(projectsDir, proj)).isDirectory()) {
+            configSources.push({ path: join(projectsDir, proj, '.mcp.json'), label: `agents/${agentName}/projects/${proj}/.mcp.json`, agentWritable: true })
+          }
+        }
+      } catch { /* ignore */ }
+    }
+  }
+  for (const extPath of getExternalProjectPaths()) {
+    configSources.push({ path: join(extPath, '.mcp.json'), label: join(extPath, '.mcp.json'), agentWritable: true })
+  }
+  for (const src of configSources) {
+    try {
+      const parsed = JSON.parse(readFileOr(src.path, '{}'))
+      if (parsed.mcpServers && parsed.mcpServers[connectorName]) return { config: parsed.mcpServers[connectorName], source: src.label, agentWritable: src.agentWritable }
+    } catch { /* fall through */ }
+  }
+  return null
+}
+
+/** AGENTCREATEPR2B-1119: one server config into an agent's server list, its other servers kept (the assign route's
+ *  per-target write). The caller has checked the agent name against the known agents. */
+export function writeConnectorIntoAgent(agentName: string, connectorName: string, connectorConfig: unknown): void {
+  const mcpPath = join(AGENTS_BASE_DIR, agentName, '.mcp.json')
+  const mcpConfig = readJsonObjectForWrite(mcpPath) as any
+  if (!mcpConfig.mcpServers) mcpConfig.mcpServers = {}
+  mcpConfig.mcpServers[connectorName] = connectorConfig
+  writeMcpJsonFile(mcpPath, JSON.stringify(mcpConfig, null, 2))
 }
 
 export async function tryHandleConnectors(ctx: RouteContext): Promise<boolean> {
@@ -299,6 +350,11 @@ export async function tryHandleConnectors(ctx: RouteContext): Promise<boolean> {
   }
 
   if (path === '/api/connectors/external-paths' && method === 'POST') {
+    // OWNERGATE2-1104: adds a project directory whose .mcp.json servers the dashboard then lists and offers to assign to agents; owner-only.
+    if (!mayActAsOwner(ctx.auth, req)) {
+      refuseOwner(res, 'Adding an external project path needs the dashboard login (an owner session).')
+      return true
+    }
     const body = await readBody(req)
     const { path: p } = JSON.parse(body.toString()) as { path: string }
     const result = addExternalProjectPath(p)
@@ -308,6 +364,11 @@ export async function tryHandleConnectors(ctx: RouteContext): Promise<boolean> {
   }
 
   if (path === '/api/connectors/external-paths' && method === 'DELETE') {
+    // OWNERGATE2-1104: removes an external project path (symmetric with the POST); owner-only.
+    if (!mayActAsOwner(ctx.auth, req)) {
+      refuseOwner(res, 'Removing an external project path needs the dashboard login (an owner session).')
+      return true
+    }
     const body = await readBody(req)
     const { path: p } = JSON.parse(body.toString()) as { path: string }
     const paths = removeExternalProjectPath(p)
@@ -321,6 +382,11 @@ export async function tryHandleConnectors(ctx: RouteContext): Promise<boolean> {
   }
 
   if (path === '/api/connectors/github-repos' && method === 'POST') {
+    // OWNERGATE2-1104: clones a GitHub repo onto the host and runs npm install in it (with runScripts, its lifecycle scripts: code execution), and vaults the env values sent with it; owner-only.
+    if (!mayActAsOwner(ctx.auth, req)) {
+      refuseOwner(res, 'Installing a GitHub repo needs the dashboard login (an owner session).')
+      return true
+    }
     const body = await readBody(req)
     const { url, env, runScripts } = JSON.parse(body.toString()) as { url: string, env?: Record<string, string>, runScripts?: unknown }
     if (!url?.trim()) { json(res, { error: 'URL is required' }, 400); return true }
@@ -349,6 +415,11 @@ export async function tryHandleConnectors(ctx: RouteContext): Promise<boolean> {
 
   const githubRepoMatch = path.match(/^\/api\/connectors\/github-repos\/([^/]+)$/)
   if (githubRepoMatch && method === 'DELETE') {
+    // OWNERGATE2-1104: deletes an installed GitHub repo's directory and entry; owner-only.
+    if (!mayActAsOwner(ctx.auth, req)) {
+      refuseOwner(res, 'Removing a GitHub repo needs the dashboard login (an owner session).')
+      return true
+    }
     const name = decodeURIComponent(githubRepoMatch[1])
     const result = removeGitHubRepo(name)
     if (result.error) { json(res, { error: result.error }, 404); return true }
@@ -357,6 +428,11 @@ export async function tryHandleConnectors(ctx: RouteContext): Promise<boolean> {
   }
 
   if (githubRepoMatch && method === 'PATCH') {
+    // OWNERGATE2-1104: git pull plus npm install in the repo, and flips runScripts (lifecycle scripts: code execution); owner-only, like the POST.
+    if (!mayActAsOwner(ctx.auth, req)) {
+      refuseOwner(res, 'Updating a GitHub repo needs the dashboard login (an owner session).')
+      return true
+    }
     const name = decodeURIComponent(githubRepoMatch[1])
     // The body is optional (older clients send none); only `runScripts` is read.
     const raw = (await readBody(req)).toString().trim()
@@ -437,6 +513,12 @@ export async function tryHandleConnectors(ctx: RouteContext): Promise<boolean> {
   }
 
   if (path === '/api/connectors' && method === 'POST') {
+    // OWNERGATE2-1104: runs `claude mcp add` (user or project scope) with a caller-given stdio command, i.e. a
+    // command every agent on that scope will launch; owner-only, before the body is read and before any spawn.
+    if (!mayActAsOwner(ctx.auth, req)) {
+      refuseOwner(res, 'Adding a connector needs the dashboard login (an owner session).')
+      return true
+    }
     const body = await readBody(req)
     const data = JSON.parse(body.toString()) as {
       name: string
@@ -569,6 +651,12 @@ export async function tryHandleConnectors(ctx: RouteContext): Promise<boolean> {
 
   const connectorAssignMatch = path.match(/^\/api\/connectors\/(.+)\/assign$/)
   if (connectorAssignMatch && method === 'POST') {
+    // OWNERGATE2-1104: writes agents/<name>/.mcp.json (which MCP servers, and so which commands, an agent runs),
+    // the same file PUT /api/agents/:name gates as mcpJson; without this the assign was a way around that gate.
+    if (!mayActAsOwner(ctx.auth, req)) {
+      refuseOwner(res, 'Assigning a connector to agents needs the dashboard login (an owner session).')
+      return true
+    }
     const connectorName = decodeURIComponent(connectorAssignMatch[1])
     const body = await readBody(req)
     const { agents: rawTargetAgents, allAgents: rawVisibleAgents } = JSON.parse(body.toString()) as { agents: string[], allAgents?: string[] }
@@ -584,47 +672,11 @@ export async function tryHandleConnectors(ctx: RouteContext): Promise<boolean> {
       return true
     }
 
-    let connectorConfig: any = null
-    const configSources = [
-      join(PROJECT_ROOT, '.mcp.json'),
-      join(homedir(), '.claude.json'),
-    ]
-    for (const agentName of listAgentNames()) {
-      configSources.push(join(AGENTS_BASE_DIR, agentName, '.mcp.json'))
-      const projectsDir = join(AGENTS_BASE_DIR, agentName, 'projects')
-      if (existsSync(projectsDir)) {
-        try {
-          for (const proj of readdirSync(projectsDir)) {
-            if (statSync(join(projectsDir, proj)).isDirectory()) {
-              configSources.push(join(projectsDir, proj, '.mcp.json'))
-            }
-          }
-        } catch { /* ignore */ }
-      }
-    }
-    for (const extPath of getExternalProjectPaths()) {
-      configSources.push(join(extPath, '.mcp.json'))
-    }
-    for (const src of configSources) {
-      try {
-        const parsed = JSON.parse(readFileOr(src, '{}'))
-        if (parsed.mcpServers && parsed.mcpServers[connectorName]) {
-          connectorConfig = parsed.mcpServers[connectorName]
-          break
-        }
-      } catch { /* fall through */ }
-    }
+    const connectorConfig = findConnectorConfig(connectorName)
     if (!connectorConfig) { json(res, { error: 'Connector not found' }, 404); return true }
 
     const targetSet = new Set(targetAgents)
-    for (const agentName of targetAgents) {
-      const mcpPath = join(AGENTS_BASE_DIR, agentName, '.mcp.json')
-      let mcpConfig: any = {}
-      mcpConfig = readJsonObjectForWrite(mcpPath) as any
-      if (!mcpConfig.mcpServers) mcpConfig.mcpServers = {}
-      mcpConfig.mcpServers[connectorName] = connectorConfig
-      atomicWriteFileSync(mcpPath, JSON.stringify(mcpConfig, null, 2))
-    }
+    for (const agentName of targetAgents) writeConnectorIntoAgent(agentName, connectorName, connectorConfig)
 
     if (visibleAgents) {
       for (const agentName of visibleAgents) {
@@ -634,7 +686,7 @@ export async function tryHandleConnectors(ctx: RouteContext): Promise<boolean> {
           const mcpConfig = JSON.parse(readFileOr(mcpPath, '{}'))
           if (mcpConfig.mcpServers && mcpConfig.mcpServers[connectorName]) {
             delete mcpConfig.mcpServers[connectorName]
-            atomicWriteFileSync(mcpPath, JSON.stringify(mcpConfig, null, 2))
+            writeMcpJsonFile(mcpPath, JSON.stringify(mcpConfig, null, 2))
           }
         } catch { /* skip */ }
       }
@@ -691,6 +743,11 @@ export async function tryHandleConnectors(ctx: RouteContext): Promise<boolean> {
 
   const catalogInstallMatch = path.match(/^\/api\/mcp-catalog\/([^/]+)\/install$/)
   if (catalogInstallMatch && method === 'POST') {
+    // OWNERGATE2-1104: runs `claude mcp add --scope user`, i.e. adds an MCP server (a command the host runs) for every agent on the machine, and vaults the keys sent with it; owner-only.
+    if (!mayActAsOwner(ctx.auth, req)) {
+      refuseOwner(res, 'Installing an MCP server from the catalog needs the dashboard login (an owner session).')
+      return true
+    }
     const id = decodeURIComponent(catalogInstallMatch[1])
     try {
       const catalog = loadMcpCatalog()
@@ -746,6 +803,12 @@ export async function tryHandleConnectors(ctx: RouteContext): Promise<boolean> {
 
   const catalogUninstallMatch = path.match(/^\/api\/mcp-catalog\/([^/]+)\/uninstall$/)
   if (catalogUninstallMatch && method === 'DELETE') {
+    // OWNERGATE3-1104 (review): runs `claude mcp remove` on the user and project scope, i.e. takes an MCP server away
+    // from every agent on the machine; the install twin is owner-only, so is this. Before the catalog read and any spawn.
+    if (!mayActAsOwner(ctx.auth, req)) {
+      refuseOwner(res, 'Removing an MCP server installed from the catalog needs the dashboard login (an owner session).')
+      return true
+    }
     const id = decodeURIComponent(catalogUninstallMatch[1])
     try {
       const catalog = loadMcpCatalog()
@@ -772,10 +835,25 @@ export async function tryHandleConnectors(ctx: RouteContext): Promise<boolean> {
   }
 
   // === Vault ===
+  // MAINAUTH1107 (Samu 72304/72307, Dani 72305): an agent's API key (agent-<name>-api-key, the main agent's too) decides
+  // which Anthropic Console account that agent's prompts go to. With the shared access token any sub-agent could
+  // otherwise swap the main agent's key for one of its own account (its prompts would then reach that account:
+  // data leaving, not only billing) or delete it. So writing or deleting one through the generic routes needs the
+  // dashboard login, the same gate as the agent editor's authMode/apiKey fields. Reading is unchanged (the vault ACL).
+  const AGENT_API_KEY_ID = /^agent-[^/]+-api-key$/
+  // VAULTWRITEGATE1204: machine-rotated, single-use secrets. The rotation kills the old value, so the rotating script
+  // cannot wait for the owner to store the new one; these stay writable with the access token, each such overwrite is
+  // audited. A closed list of names, never a pattern.
+  const MACHINE_ROTATED_IDS: ReadonlySet<string> = new Set(['SLACK_ACCESS_TOKEN', 'SLACK_REFRESH_TOKEN'])
+  const agentApiKeyWriteRefused = (id: string): boolean => AGENT_API_KEY_ID.test(id) && !mayActAsOwner(ctx.auth, req)
+  // VAULTWRITEGATE1204: replacing a secret that already exists needs the owner; a new id stays open to the fleet.
+  const overwriteRefused = (id: string): boolean => listSecrets().some((s) => s.id === id) && !mayActAsOwner(ctx.auth, req)
+
   if (path === '/api/vault' && method === 'GET') {
     // ssh-key-* entries are managed exclusively via the SSH key pool
     // (/api/vault/ssh-keys) and must not appear as generic secret cards too.
-    json(res, { secrets: listSecrets().filter(s => !s.id.startsWith('ssh-key-')) })
+    // web-login-* passwords are managed by /api/vault/web-logins (VAULTLOGIN1112), the same way.
+    json(res, { secrets: listSecrets().filter(s => !s.id.startsWith('ssh-key-') && !isWebLoginSecretId(s.id)) })
     return true
   }
 
@@ -783,6 +861,16 @@ export async function tryHandleConnectors(ctx: RouteContext): Promise<boolean> {
     const body = await readBody(req)
     const { id, label, value } = JSON.parse(body.toString()) as { id: string, label: string, value: string }
     if (!id?.trim() || !value) { json(res, { error: 'id and value required' }, 400); return true }
+    if (isWebLoginSecretId(id)) { json(res, { error: 'A web login password is managed by /api/vault/web-logins' }, 403); return true }
+    if (agentApiKeyWriteRefused(id.trim())) {
+      refuseOwner(res, 'Storing an agent API key needs the dashboard login (an owner session): it decides which Console account the agent runs on.')
+      return true
+    }
+    const tokenOverwrite = overwriteRefused(id.trim())
+    if (tokenOverwrite && !MACHINE_ROTATED_IDS.has(id.trim())) {
+      refuseOwner(res, 'Replacing an existing secret needs the dashboard login (an owner session). A new id can be stored with the access token.')
+      return true
+    }
     if (label !== undefined && label !== null && typeof label !== 'string') { json(res, { error: 'label must be a string' }, 400); return true }
     // An unchanged stored label passes whatever its length (value rotation re-sends it); a new
     // secret or a changed label is capped. listSecrets() never decrypts anything.
@@ -792,6 +880,7 @@ export async function tryHandleConnectors(ctx: RouteContext): Promise<boolean> {
       return true
     }
     setSecret(id.trim(), normalizeVaultLabel(id.trim(), label ?? ''), value)
+    if (tokenOverwrite) logger.warn({ event: 'vault-overwrite', id: id.trim(), ...principalOf(ctx.auth), reason: 'machine-rotated' }, 'vault: a machine-rotated secret was replaced with the access token')
     const syncResult = syncSecret(id.trim())
     json(res, { ok: true, synced: syncResult.updated })
     return true
@@ -812,12 +901,17 @@ export async function tryHandleConnectors(ctx: RouteContext): Promise<boolean> {
     const acl = readVaultAcl()
     const values: Record<string, string> = Object.create(null)
     const missing: string[] = []
-    const refused: Array<{ id: string; reason: 'ssh-key' | 'acl' }> = []
+    const refused: Array<{ id: string; reason: 'ssh-key' | 'web-login' | 'acl' }> = []
     for (const raw of ids as string[]) {
       const id = raw.trim()
       if (isSshPrivateKeyId(id)) {
         logVaultRead(id, ctx.auth, listSecrets().some(s => s.id === id), acl, { channel: 'resolve', refused: true })
         refused.push({ id, reason: 'ssh-key' })
+        continue
+      }
+      if (isWebLoginSecretId(id)) {
+        logVaultRead(id, ctx.auth, listSecrets().some(s => s.id === id), acl, { channel: 'resolve', refused: true })
+        refused.push({ id, reason: 'web-login' })
         continue
       }
       if (vaultReadRefused(id, ctx.auth, acl)) {
@@ -840,7 +934,7 @@ export async function tryHandleConnectors(ctx: RouteContext): Promise<boolean> {
   // /api/vault/ssh-servers matches THIS generic secret-store route first
   // (id="ssh-servers"), finds no such secret, and returns 404 before
   // tryHandleVaultSsh ever runs (2026-07-01, frontend/backend Vault epic).
-  const isVaultSubroute = vaultMatch && ['bindings', 'sync', 'scan', 'import', 'ssh-servers', 'ssh-keys', 'resolve'].includes(vaultMatch[1])
+  const isVaultSubroute = vaultMatch && ['bindings', 'sync', 'scan', 'import', 'ssh-servers', 'ssh-keys', 'resolve', 'web-logins'].includes(vaultMatch[1])
   if (vaultMatch && !isVaultSubroute && method === 'GET') {
     const id = decodeURIComponent(vaultMatch[1])
     // VAULTSZELES826: SSH private keys are NEVER served by this generic value route.
@@ -854,6 +948,12 @@ export async function tryHandleConnectors(ctx: RouteContext): Promise<boolean> {
     if (isSshPrivateKeyId(id)) {
       logVaultRead(id, ctx.auth, listSecrets().some(s => s.id === id), readVaultAcl(), { channel: 'value', refused: true })
       json(res, { error: 'SSH private keys are not served by this route' }, 403)
+      return true
+    }
+    // VAULTLOGIN1112: a web login's password is typed by the filler only; it is never served.
+    if (isWebLoginSecretId(id)) {
+      logVaultRead(id, ctx.auth, listSecrets().some(s => s.id === id), readVaultAcl(), { channel: 'value', refused: true })
+      json(res, { error: 'Web login passwords are not served by this route' }, 403)
       return true
     }
     const acl = readVaultAcl()
@@ -881,6 +981,7 @@ export async function tryHandleConnectors(ctx: RouteContext): Promise<boolean> {
       json(res, { error: 'SSH private keys are managed by the SSH key pool' }, 403)
       return true
     }
+    if (isWebLoginSecretId(id)) { json(res, { error: 'A web login password is managed by /api/vault/web-logins' }, 403); return true }
     let body: { label?: unknown } | null
     try { body = JSON.parse((await readBody(req)).toString()) } catch { json(res, { error: 'Invalid JSON body' }, 400); return true }
     if (!body || typeof body !== 'object' || typeof body.label !== 'string') {
@@ -897,7 +998,13 @@ export async function tryHandleConnectors(ctx: RouteContext): Promise<boolean> {
   }
 
   if (vaultMatch && !isVaultSubroute && method === 'DELETE') {
+    // VAULTWRITEGATE1204: deleting a secret needs the owner.
+    if (!mayActAsOwner(ctx.auth, req)) {
+      refuseOwner(res, 'Deleting a secret needs the dashboard login (an owner session).')
+      return true
+    }
     const id = decodeURIComponent(vaultMatch[1])
+    if (isWebLoginSecretId(id)) { json(res, { error: 'A web login password is managed by /api/vault/web-logins' }, 403); return true }
     if (!deleteSecret(id)) { json(res, { error: 'Not found' }, 404); return true }
     removeBindingsForSecret(id)
     json(res, { ok: true })
@@ -940,6 +1047,14 @@ export async function tryHandleConnectors(ctx: RouteContext): Promise<boolean> {
       logger.warn({ event: 'vault-binding-refused', vaultSecretId: data.vaultSecretId, kind, principal,
         via: data.headerName?.trim() ? 'header' : 'env' }, 'vault: SSH private key binding refused')
       json(res, { error: 'SSH private keys cannot be bound to an env var or a header' }, 400)
+      return true
+    }
+    // VAULTLOGIN1112: nor a web login password (the filler types it; it never goes into a process env or a header).
+    if (isWebLoginSecretId(data.vaultSecretId)) {
+      const { kind, principal } = principalOf(ctx.auth)
+      logger.warn({ event: 'vault-binding-refused', vaultSecretId: data.vaultSecretId, kind, principal,
+        via: data.headerName?.trim() ? 'header' : 'env' }, 'vault: web login password binding refused')
+      json(res, { error: 'Web login passwords cannot be bound to an env var or a header' }, 400)
       return true
     }
 
@@ -1023,6 +1138,15 @@ export async function tryHandleConnectors(ctx: RouteContext): Promise<boolean> {
         targets: Array<{ mcpFilePath: string, serverName: string }>
       }>
     }
+    // MAINAUTH1107: an import names its vault id freely, so it is the same write door as POST /api/vault.
+    if (Array.isArray(importRequests) && importRequests.some((imp) => typeof imp?.vaultId === 'string' && agentApiKeyWriteRefused(imp.vaultId.trim()))) {
+      refuseOwner(res, 'Importing into an agent API key needs the dashboard login (an owner session).')
+      return true
+    }
+    if (Array.isArray(importRequests) && importRequests.some((imp) => typeof imp?.vaultId === 'string' && overwriteRefused(imp.vaultId.trim()))) {
+      refuseOwner(res, 'Importing into an existing secret needs the dashboard login (an owner session).')
+      return true
+    }
     let imported = 0
     let bound = 0
     const errors: string[] = []
@@ -1039,11 +1163,13 @@ export async function tryHandleConnectors(ctx: RouteContext): Promise<boolean> {
         errors.push(`Could not read value for ${imp.envVar} from ${imp.serverName}`)
         continue
       }
-      setSecret(imp.vaultId, imp.label, value)
+      // VAULTWRITEGATE1204: store under the same trimmed id the owner gate checked.
+      const vaultId = typeof imp.vaultId === 'string' ? imp.vaultId.trim() : imp.vaultId
+      setSecret(vaultId, imp.label, value)
       imported++
       if (imp.createBinding && imp.targets.length > 0) {
-        addBinding({ vaultSecretId: imp.vaultId, envVar: imp.envVar, targets: imp.targets })
-        const sync = syncSecret(imp.vaultId)
+        addBinding({ vaultSecretId: vaultId, envVar: imp.envVar, targets: imp.targets })
+        const sync = syncSecret(vaultId)
         bound++
         errors.push(...sync.errors)
       }

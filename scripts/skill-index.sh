@@ -9,6 +9,7 @@
 #                   <AGENT_DIR>/.claude/skills/.skill-index.md
 #                   (backward-compatible format for no-arg callers)
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GLOBAL_SKILLS_DIR="$HOME/.claude/skills"
 
 if [ $# -ge 1 ]; then
@@ -50,49 +51,6 @@ fi
 
 SKILL_COUNT=0
 
-# GG fork: description kinyerése a YAML frontmatterből -- kezeli az egysoros,
-# a folded (`>`) és a literal (`|`) formát is, karakter-alapon vág, és escape-eli
-# a markdown tábla-elválasztó pipe-ot.
-extract_desc() {
-  python3 - "$1" <<'PY' 2>/dev/null
-import re, sys
-try:
-    lines = open(sys.argv[1], encoding="utf-8", errors="replace").read().splitlines()
-except OSError:
-    sys.exit(0)
-
-# frontmatter blokk: az első '---' és a lezáró '---' között
-if not lines or lines[0].strip() != "---":
-    sys.exit(0)
-try:
-    end = lines.index("---", 1)
-except ValueError:
-    end = len(lines)
-fm = lines[1:end]
-
-parts = []
-for i, line in enumerate(fm):
-    m = re.match(r"^description:\s*(.*)$", line)
-    if not m:
-        continue
-    head = m.group(1).strip()
-    if head in (">", "|", ">-", "|-", ">+", "|+"):
-        # blokk-scalar: a következő behúzott sorok tartoznak hozzá
-        for cont in fm[i + 1:]:
-            if cont.strip() and not cont.startswith((" ", "\t")):
-                break
-            parts.append(cont.strip())
-    else:
-        parts.append(head)
-    break
-
-desc = " ".join(p for p in parts if p)
-desc = desc.strip().strip("\"'")
-desc = re.sub(r"\s+", " ", desc).replace("|", "\\|")
-print(desc[:120])
-PY
-}
-
 index_skills_dir() {
   local dir="$1"
   local scope="$2"  # only used when MERGED=1
@@ -108,10 +66,16 @@ index_skills_dir() {
     fi
 
     local desc
-    # GG fork: a korábbi grep+sed+cut nem kezelte a YAML folded/literal scalart
-    # (`description: >`) -- 6 skill leírása üresen maradt --, és a `cut -c` bájtban
-    # vágott, ami félbevágta az UTF-8 karaktereket (a fájl bináris lett a grep-nek).
-    desc=$(extract_desc "$skill_md")
+    # `cut -c` is byte-oriented in GNU coreutils even under a UTF-8 locale, so
+    # a 120-byte cut lands mid-character on accented text and writes a broken
+    # byte into the index every agent reads. python3 counts characters.
+    # IDXBLOCK1118: a `grep "^description:"` also turned a YAML block scalar
+    # (`description: >` with the text below) into a lone ">"; skill-desc.py
+    # reads the frontmatter and joins it onto one line.
+    desc=$(python3 "$SCRIPT_DIR/skill-desc.py" "$skill_md" 2>/dev/null)
+    # GG fork: a markdown tábla-elválasztó pipe escape-elése, különben egy `|` a leírásban
+    # új oszlopot nyit az indexben (a korábbi GG extract_desc ezt is csinálta).
+    desc=${desc//|/\\|}
     if [ -z "$desc" ]; then
       desc="(nincs leírás)"
     fi

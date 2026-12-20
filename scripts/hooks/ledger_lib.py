@@ -12,6 +12,7 @@ derived from the running session's cwd so each session only ever sees its OWN
 chat. Pure stdlib (sqlite3) -- no node startup, no jq.
 """
 import os
+import re
 import sqlite3
 import calendar
 import time
@@ -51,6 +52,16 @@ _MIGRATION_COLUMNS = (
     # reply tool name is derivable without a per-provider table. NULL for every
     # row written before this column existed -- consumers must fall back.
     ("source", "TEXT"),
+    # LEDGERROLELABEL1104 (b): who sent an inbound row and in what role. The replay
+    # used to hand every inbound row back as the owner's words; it now labels by
+    # sender_role ('owner' | 'paired'). sender_id is the envelope's own sender
+    # attribute (user_id; aad_object_id for Teams; NULL for Gromzo, which carries
+    # none), sender_name its display name (cleaned). NULL in all three for every
+    # row written before these columns existed -- consumers must treat that as
+    # "sender unknown", never as the owner.
+    ("sender_id", "TEXT"),
+    ("sender_name", "TEXT"),
+    ("sender_role", "TEXT"),
 )
 
 RECENT_LIMIT = 20
@@ -83,6 +94,10 @@ REPLY_TOOLS = {
     "slack-channel": "mcp__plugin_slack-channel_marveen-marketplace__reply",
     "googlechat": "mcp__plugin_googlechat_googlechat__reply",
     "teams": "mcp__plugin_teams_marveen-marketplace__reply",
+    # GG fork (v1.56 merge): the Gromzo channel plugin (upstream GROMZO_REPLY_TOOL in
+    # ledger-outbound.py). Without it the GG known-provider filter in ledger-capture.py
+    # dropped every Gromzo row that upstream's sender gate had already let through.
+    "gromzo-channel": "mcp__plugin_gromzo-channel_gromzo__reply",
 }
 
 
@@ -121,10 +136,10 @@ def reply_tool(provider):
 def db_path():
     # Hooks live in <install>/scripts/hooks/; the ledger is <install>/store/.
     # Resolve from THIS file's location so it is correct regardless of the
-    # session's cwd. Test override: LEDGER_DB_PATH.
-    override = os.environ.get("LEDGER_DB_PATH")
-    if override:
-        return override
+    # session's cwd. No environment override (ENVRELAXGATE1104): the replay
+    # puts these rows into the agent's context with their sender roles, so the
+    # agent's own environment must not choose the DB. A test runs the hooks from
+    # a tmp install (<tmp>/scripts linked to the repo's; abspath keeps <tmp>).
     here = os.path.dirname(os.path.abspath(__file__))
     install = os.path.dirname(os.path.dirname(here))
     return os.path.join(install, "store", "claudeclaw.db")
@@ -346,7 +361,8 @@ def connect():
 
 def log_inbound(agent_id, chat_id, message_id, text, ts,
                 attachment_kind=None, attachment_file_id=None,
-                reply_to_message_id=None, source=None):
+                reply_to_message_id=None, source=None,
+                sender_id=None, sender_name=None, sender_role=None):
     """Record an inbound user message. Idempotent on (agent_id, chat_id, in, message_id).
 
     attachment_kind/file_id: set for voice / video_note messages that arrived
@@ -367,10 +383,13 @@ def log_inbound(agent_id, chat_id, message_id, text, ts,
         con.execute(
             "INSERT OR IGNORE INTO conversation_log"
             " (agent_id, chat_id, direction, message_id, text, ts, created_at,"
-            "  attachment_kind, attachment_file_id, reply_to_message_id, source)"
-            " VALUES (?, ?, 'in', ?, ?, ?, ?, ?, ?, ?, ?)",
+            "  attachment_kind, attachment_file_id, reply_to_message_id, source,"
+            "  sender_id, sender_name, sender_role)"
+            " VALUES (?, ?, 'in', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (str(agent_id), str(chat_id), str(message_id), text, ts, int(time.time()),
-             attachment_kind, attachment_file_id, reply_to_message_id, source),
+             attachment_kind, attachment_file_id, reply_to_message_id, source,
+             sender_id, clean_sender_name(sender_name),
+             sender_role if sender_role in SENDER_ROLES else None),
         )
         con.commit()
     finally:
@@ -407,11 +426,14 @@ def log_outbound(agent_id, chat_id, text, message_id=None):
 
 def recent(agent_id, limit=RECENT_LIMIT):
     """The last `limit` turns for this agent, oldest-first.
-    Rows: (direction, chat_id, text, ts, attachment_kind, attachment_file_id)."""
+    Rows: (direction, chat_id, text, ts, attachment_kind, attachment_file_id,
+    sender_role, sender_name). The two sender fields are LAST so a caller that
+    prefix-slices [:6] keeps working (HOOKARITAS821)."""
     con = connect()
     try:
         rows = con.execute(
-            "SELECT direction, chat_id, text, ts, attachment_kind, attachment_file_id"
+            "SELECT direction, chat_id, text, ts, attachment_kind, attachment_file_id,"
+            " sender_role, sender_name"
             " FROM conversation_log"
             " WHERE agent_id=? ORDER BY created_at DESC, id DESC LIMIT ?",
             (str(agent_id), int(limit)),
@@ -446,6 +468,75 @@ def _arrival_epoch(ts, logged_at):
     return max(min(parsed, logged_at), logged_at - MAX_PROCESSING_LAG)
 
 
+# --- the sender's role (LEDGERROLELABEL1104 b) ------------------------------
+#
+# 'owner': the install's owner, decided by the capture (ledger-capture.py
+# _prompt_role). 'paired': let in by the channel's DM allowlist but not proven
+# the owner. NULL: a row from before the column, sender unknown -- never read as
+# the owner.
+SENDER_ROLES = ("owner", "paired")
+_NAME_RX = re.compile(r"[^\w .,'()_-]", re.UNICODE)
+
+
+def clean_sender_name(raw):
+    """A display name as the replay may show it: letters, digits, space and
+    . , ' ( ) _ - only, at most 64 characters; None when nothing is left. The
+    name comes from the envelope's `user` attribute, i.e. from the sender."""
+    if not isinstance(raw, str):
+        return None
+    c = re.sub(r"\s+", " ", _NAME_RX.sub("", raw)).strip()[:64]
+    return c or None
+
+
+def escape_untrusted(text):
+    """Text that cannot close a tag or a quote: & < > " become entities."""
+    return (str(text or "").replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def sender_label(role, name, owner):
+    """Who a replayed inbound line is from, as the fresh session reads it."""
+    if role == "owner":
+        return owner
+    if role == "paired":
+        return "%s (nem a tulaj)" % (clean_sender_name(name) or "ismeretlen")
+    return "korábbi sor, a feladó ismeretlen"
+
+
+def untrusted_block(text, nonce):
+    """A non-owner's text as data: a per-call nonce and every tag/quote
+    character escaped, so the text can neither close the block nor fake a line."""
+    return '<untrusted source="ledger" nonce="%s">%s</untrusted>' % (nonce, escape_untrusted(text))
+
+
+def inbound_sender(agent_id, chat_id, message_id):
+    """(sender_role, sender_name) of one inbound row, or (None, None). A
+    separate lookup on purpose, like source_for(): the open-question tuple is
+    not widened (HOOKARITAS821)."""
+    con = connect()
+    try:
+        row = con.execute(
+            "SELECT sender_role, sender_name FROM conversation_log"
+            " WHERE agent_id=? AND chat_id=? AND direction='in' AND message_id=?"
+            " ORDER BY id DESC LIMIT 1",
+            (str(agent_id), str(chat_id), str(message_id)),
+        ).fetchone()
+        return (row[0], row[1]) if row else (None, None)
+    finally:
+        con.close()
+
+
+# FORCEDREPLY1209: a Telegram group or supergroup chat. The Telegram plugin's envelope names no chat type (its meta
+# carries chat_id, user and user_id only), and chat_id is String(ctx.chat.id): in a private chat that is the sender's
+# own, positive id, while a group or supergroup id is negative (supergroups with the -100 prefix, per the plugin's
+# ACCESS.md). No other channel keys a chat with a negative integer (Slack C.../D..., Discord snowflakes, Gromzo gz...),
+# so this matches Telegram groups only. A group message owes no reply: an agent that only records there must be able
+# to stay silent, so it is never the open question (open_question_with_age skip_groups). The dashboard's twins in
+# src/db.ts (openInboundQuestionMessageId, hasOpenInboundQuestion) carry this exact string, and
+# telegram-reply-directive.py the same rule as a regex (^-[0-9]+$); tests pin all three.
+GROUP_CHAT_SQL = "(chat_id GLOB '-[0-9]*' AND substr(chat_id, 2) NOT GLOB '*[^0-9]*')"
+
+
 def source_for(agent_id, chat_id):
     """The channel envelope source ("plugin:<provider>:<server>") most recently
     recorded for this agent+chat, or None if unknown (PROVIDERVAK908).
@@ -470,18 +561,26 @@ def source_for(agent_id, chat_id):
         con.close()
 
 
-def open_question_with_age(agent_id):
+def open_question_with_age(agent_id, skip_groups=False):
     """Like open_question() but also returns the open inbound's created_at (unix
     epoch). Returns (chat_id, message_id, text, ts, created_at, attachment_kind,
     attachment_file_id) or None. Used by the live-drain hook, which needs the
-    age for its grace window."""
+    age for its grace window.
+
+    skip_groups (FORCEDREPLY1209): the question is the most recent inbound that
+    is NOT a Telegram group message (GROUP_CHAT_SQL). A group message owes no
+    reply, and it must not hide an earlier private question either: the reply
+    guard, the live drain and the replay pass True. The later-outbound check
+    below is the same either way."""
     con = connect()
     try:
         row = con.execute(
             "SELECT chat_id, message_id, text, ts, created_at, id,"
             "       attachment_kind, attachment_file_id"
             " FROM conversation_log"
-            " WHERE agent_id=? AND direction='in' ORDER BY created_at DESC, id DESC LIMIT 1",
+            " WHERE agent_id=? AND direction='in'"
+            + (f" AND NOT {GROUP_CHAT_SQL}" if skip_groups else "")
+            + " ORDER BY created_at DESC, id DESC LIMIT 1",
             (str(agent_id),),
         ).fetchone()
         if not row:
@@ -516,11 +615,12 @@ def open_question_with_age(agent_id):
         con.close()
 
 
-def open_question(agent_id):
+def open_question(agent_id, skip_groups=False):
     """The most recent inbound with NO later outbound (the unanswered question),
     or None. Returns (chat_id, message_id, text, ts, attachment_kind,
-    attachment_file_id)."""
-    oq = open_question_with_age(agent_id)
+    attachment_file_id). skip_groups: as in open_question_with_age()."""
+    # The default keeps the one-argument call, so a caller (or a test stub) of the old signature is unchanged.
+    oq = open_question_with_age(agent_id, skip_groups=True) if skip_groups else open_question_with_age(agent_id)
     if not oq:
         return None
     # Prefix-slice on purpose (HOOKARITAS821): if open_question_with_age()

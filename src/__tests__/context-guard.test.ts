@@ -49,6 +49,8 @@ function inputs(overrides: Partial<GuardInputs> = {}): GuardInputs {
     // default to unmeasurable: every pre-existing case below must keep
     // describing an agent this tier cannot act on.
     dailyHandoffDue: false,
+    periodicHandoffDue: false,
+    taskCloseHandoffDue: false,
     // Idle-flush probes default to unmeasurable, so every pre-existing case
     // below describes an agent the idle tier cannot act on. That keeps this
     // helper's change from silently arming a new tier under the old tests.
@@ -96,15 +98,26 @@ describe('contextLimitForModel / calibrateLimit', () => {
     // 985k-999k, opus-5 979k live) -- the blanket-200k guess restarted
     // working agents at ~21% real usage.
     expect(contextLimitForModel('claude-fable-5')).toBe(1_000_000)
+    // Fable 5.2: Claude Code 2.1.341 reports a 1000000 window for the bare id (measured 2026-12-12), so it takes the
+    // 1M family rule like 5.1; the 200k line measured on 2.1.319 (FABLE52SELECTOR1109) is gone.
+    expect(contextLimitForModel('claude-fable-5-2')).toBe(1_000_000)
+    expect(contextLimitForModel('anthropic.claude-fable-5-2')).toBe(1_000_000)
+    expect(contextLimitForModel('claude-fable-5-2[1m]')).toBe(1_000_000)
+    expect(contextLimitForModel('claude-fable-5-1')).toBe(1_000_000)
+    expect(contextLimitForModel('claude-fable-5-20')).toBe(1_000_000)
     expect(contextLimitForModel('fable-5')).toBe(1_000_000)
     expect(contextLimitForModel('claude-mythos-5')).toBe(1_000_000)
     expect(contextLimitForModel('claude-opus-4-8')).toBe(1_000_000)
     expect(contextLimitForModel('claude-opus-4-6')).toBe(1_000_000)
     expect(contextLimitForModel('claude-opus-5')).toBe(1_000_000)
     expect(contextLimitForModel('claude-opus-5[1m]')).toBe(1_000_000)
-    // Sonnet stays 200k: never observed above 198k on this host. Haiku 200k
-    // by spec; unknown models stay conservative (calibration steps them up).
-    expect(contextLimitForModel('claude-sonnet-5')).toBe(200_000)
+    // Sonnet 5 is 1M (the client's own model catalog says window:1e6). Haiku
+    // 200k by spec; unknown models stay conservative (calibration steps them up).
+    expect(contextLimitForModel('claude-sonnet-5')).toBe(1_000_000)
+    expect(contextLimitForModel('anthropic.claude-sonnet-5')).toBe(1_000_000)
+    // The widened pattern must not reach the 200k Sonnet 4 line.
+    expect(contextLimitForModel('claude-sonnet-4-5')).toBe(200_000)
+    expect(contextLimitForModel('claude-sonnet-4-0')).toBe(200_000)
     // Sonnet 5.5 runs a 1M window (status bar 216k/1M, 2026-10-12): the 200k
     // guess restarted it at ~20% real usage.
     expect(contextLimitForModel('claude-sonnet-5-5')).toBe(1_000_000)
@@ -116,6 +129,10 @@ describe('contextLimitForModel / calibrateLimit', () => {
     expect(contextLimitForModel('claude-haiku-4-5')).toBe(200_000)
     expect(contextLimitForModel('claude-opus-4-5')).toBe(200_000)
     expect(contextLimitForModel('deepseek-v4-pro')).toBe(200_000)
+    // OpenRouter DeepSeek V4: 1M, paired with the CLAUDE_CODE_MAX_CONTEXT_TOKENS
+    // export in agent-process.ts (status bar was 165k/200k without it).
+    expect(contextLimitForModel('deepseek/deepseek-v4.1-flash')).toBe(1_000_000)
+    expect(contextLimitForModel('qwen/qwen3-coder')).toBe(200_000)
     expect(contextLimitForModel(null)).toBe(200_000)
   })
 

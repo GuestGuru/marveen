@@ -1,8 +1,11 @@
 import { CHANNEL_PROVIDER, CHANNEL_TOKEN, CHANNEL_CHAT_ID, ALERT_CHAT_ID, STORE_DIR } from './config.js'
-import { normalizeChatId, resolveAlertOwnerChat } from './owner-chat.js'
+import { normalizeChatId, resolveAlertDeliveryChat } from './owner-chat.js'
 import { getProvider } from './channel-provider.js'
 import { logger } from './logger.js'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { mainGromzoPrimaryReady } from './web/main-gromzo-launch.js'
+import { MAIN_AGENT_ID } from './config.js'
 import { markIfTestRun } from './test-run-marker.js'
 import type { sendSlackNotification as SendSlack } from './slack-notify.js'
 
@@ -142,7 +145,7 @@ export interface ChannelSendResult {
  * the result has to describe the one send it made.
  */
 export async function sendOwnerMessage(text: string): Promise<ChannelSendResult> {
-  const owner = resolveAlertOwnerChat(undefined, CHANNEL_CHAT_ID, CHANNEL_PROVIDER)
+  const owner = resolveAlertDeliveryChat(undefined, CHANNEL_CHAT_ID, CHANNEL_PROVIDER)
   if (!CHANNEL_TOKEN || !owner.chatId) {
     const reason = !CHANNEL_TOKEN ? 'nincs token' : `nincs tulajdonos-chat (${owner.reason})`
     logger.warn(`Channel ertesites kihagyva: ${reason}`)
@@ -162,7 +165,7 @@ export interface AlertMeta {
 }
 
 type AlertRecipient = 'owner' | 'alert-chat'
-type AlertOutcome = 'sent' | 'partial' | 'failed' | 'skipped'
+type AlertOutcome = 'sent' | 'partial' | 'failed' | 'skipped' | 'relayed' | 'queued'
 
 // True when operational alerts go to a chat other than the owner's. Callers
 // must then leave owner/partner conversation content (e.g. a preview of a
@@ -198,6 +201,114 @@ let ownerChatMissingSink: OwnerChatMissingSink | null = null
 let lastOwnerChatMissingSignalAt = 0
 const OWNER_CHAT_MISSING_SIGNAL_MS = 60 * 60 * 1000
 
+// GROMZONOPROVIDER1108: the owner relay of a gromzo install, registered by the dashboard at start (web.ts), like the
+// owner-chat-missing sink above. Every alert goes through; dedup of repeated alerts is the callers' (as for a chat).
+let ownerRelaySink: OwnerChatMissingSink | null = null
+// The agent-text language of the install (AGENT_TEXT_LANG, else DASHBOARD_LANG): a test seam; the dashboard sets it.
+let relayLang: () => 'hu' | 'en' = () => 'hu'
+export function setOwnerRelayLang(fn: () => 'hu' | 'en'): void {
+  relayLang = fn
+}
+
+export function setOwnerRelaySink(sink: OwnerChatMissingSink | null): void {
+  ownerRelaySink = sink
+}
+
+// GROMZONOPROVIDER1108 (Samu 73588): while the install is gromzo-pending the main agent has no Gromzo channel, so it
+// could not deliver a relayed alert. The alert is kept, durable, in the store (one JSON line each, 0600, the newest
+// GROMZO_PENDING_ALERTS_MAX), and flushGromzoPendingOwnerAlerts() hands them to the main agent once it is live (the
+// dashboard sweep calls it). Never dropped in silence.
+export const GROMZO_PENDING_ALERTS_FILE = 'gromzo-owner-alerts.pending.jsonl'
+const GROMZO_PENDING_ALERTS_MAX = 50
+// Dani 73601: "ready" (mxd's socket + the main agent enrolled) is not yet delivery. channels.sh notices it on its own
+// 60 s poll and restarts the unit, and only the NEW session loads the Gromzo plugin; a relay before that lands in the
+// old session, which has no Gromzo tool and is then replaced. So an alert goes out only while the dashboard sweep has
+// SEEN the Gromzo plugin alive in the main session (setGromzoMainLive); otherwise it is kept. A process that is not
+// the dashboard never sees the sweep, so it keeps its alerts too, and the dashboard flushes them.
+let gromzoMainLive = false
+export function setGromzoMainLive(live: boolean): void {
+  gromzoMainLive = live
+}
+const defaultPendingCheck = (): boolean => !gromzoMainLive || !mainGromzoPrimaryReady(MAIN_AGENT_ID)
+let pendingCheck: () => boolean = defaultPendingCheck
+/** Test seam for the pending check (the real one reads the sweep's liveness, mxd's socket and the token file); null
+ *  restores the real one. */
+export function setGromzoPendingCheck(fn: (() => boolean) | null): void {
+  pendingCheck = fn ?? defaultPendingCheck
+}
+
+function queueGromzoOwnerAlert(text: string): boolean {
+  try {
+    const p = join(STORE_DIR, GROMZO_PENDING_ALERTS_FILE)
+    appendFileSync(p, JSON.stringify({ at: new Date().toISOString(), text }) + '\n', { mode: 0o600 })
+    const lines = readFileSync(p, 'utf-8').split('\n').filter(Boolean)
+    if (lines.length > GROMZO_PENDING_ALERTS_MAX) writeFileSync(p, lines.slice(-GROMZO_PENDING_ALERTS_MAX).join('\n') + '\n', { mode: 0o600 })
+    return true
+  } catch (err) {
+    logger.warn({ err }, 'gromzo pending owner alert could not be kept')
+    return false
+  }
+}
+
+/** Hands every kept alert to the main agent (through the relay sink) once it is live, as ONE message (one main-agent
+ *  round, not one per alert); returns how many alerts it carried. A `.flushing` file left by a crash between the two
+ *  renames goes first and is never overwritten; a relay that fails keeps it for the next sweep (Dani 73601). */
+export function flushGromzoPendingOwnerAlerts(): number {
+  if (!ownerRelaySink || pendingCheck()) return 0
+  const p = join(STORE_DIR, GROMZO_PENDING_ALERTS_FILE)
+  const taken = `${p}.flushing`
+  if (!existsSync(taken)) {
+    if (!existsSync(p)) return 0
+    try { renameSync(p, taken) } catch { return 0 }
+  }
+  const texts: string[] = []
+  for (const line of readFileSync(taken, 'utf-8').split('\n').filter(Boolean)) {
+    try {
+      const { text } = JSON.parse(line) as { text: string }
+      if (typeof text === 'string') texts.push(text)
+    } catch { /* a broken line is skipped, the rest still goes */ }
+  }
+  if (texts.length > 0) {
+    const combined = texts.length === 1 ? texts[0] : texts.map((t, i) => `(${i + 1}/${texts.length}) ${t}`).join('\n')
+    if (!relayOwnerViaMainAgent(combined)) {
+      logger.warn({ kept: texts.length }, 'gromzo: the kept alerts could not be relayed; they stay for the next sweep')
+      return 0
+    }
+  }
+  try { renameSync(taken, `${taken}.done`) } catch { /* best-effort */ }
+  logger.info({ delivered: texts.length }, 'gromzo: the alerts kept while pending went to the main agent')
+  return texts.length
+}
+
+function relayOwnerViaMainAgent(text: string, meta?: AlertMeta): boolean {
+  let pending = false
+  try { pending = pendingCheck() } catch { pending = false }
+  if (pending) {
+    const kept = queueGromzoOwnerAlert(text)
+    logAlertDelivery(meta, 'owner', kept ? 'queued' : 'failed')
+    if (kept) logger.warn('Owner alert kept: the install is gromzo-pending (no Gromzo channel yet); it goes out when the main agent is live')
+    return kept
+  }
+  if (!ownerRelaySink) {
+    logAlertDelivery(meta, 'owner', 'skipped')
+    logger.warn('Channel ertesites kihagyva: gromzo telepites, es ebben a folyamatban nincs fo-ugynok tovabbito')
+    return false
+  }
+  try {
+    let lang: 'hu' | 'en' = 'hu'
+    try { lang = relayLang() } catch { /* the default */ }
+    ownerRelaySink(lang === 'en'
+      ? '[owner-alert] An alert for the owner. Send it to them over Gromzo (the owner DM), word for word, and do not answer it here: ' + text
+      : '[owner-alert] Riasztás a tulajdonosnak. Küldd el neki a Gromzón (a tulajdonosi DM-be), szó szerint, és ne válaszolj rá itt: ' + text)
+    logAlertDelivery(meta, 'owner', 'relayed')
+    return true
+  } catch (err) {
+    logger.warn({ err }, 'gromzo owner relay could not be queued')
+    logAlertDelivery(meta, 'owner', 'failed')
+    return false
+  }
+}
+
 export function setOwnerChatMissingSink(sink: OwnerChatMissingSink | null): void {
   ownerChatMissingSink = sink
   lastOwnerChatMissingSignalAt = 0
@@ -226,7 +337,12 @@ export async function notifyOwner(text: string, meta?: AlertMeta): Promise<boole
 }
 
 async function telegramOwner(text: string, meta?: AlertMeta): Promise<boolean> {
-  // CHATID0 -- resolveAlertOwnerChat, not a truthiness test on the raw .env
+  // GROMZONOPROVIDER1108: a gromzo install has no bot token and no owner chat id: the owner lives in the Gromzo app,
+  // reached through the MAIN agent (its Gromzo channel has the owner DM). The alert goes to the main agent's inbox
+  // with a relay instruction; without a registered sink (a process that never opens the database) the log line is it.
+  if (CHANNEL_PROVIDER === 'gromzo') return relayOwnerViaMainAgent(text, meta)
+  // CHATID0 -- resolveAlertDeliveryChat (resolveAlertOwnerChat with the owner's OWNER_ALERT_CHAT_ID in front,
+  // ISSUE2556X), not a truthiness test on the raw .env
   // value. The installer writes ALLOWED_CHAT_ID=0 as its placeholder, and "0"
   // is neither empty nor falsy, so a plain truthiness/normalizeChatId-only
   // guard used to PASS on exactly the installs that had no owner chat: the
@@ -239,7 +355,7 @@ async function telegramOwner(text: string, meta?: AlertMeta): Promise<boolean> {
   // a single paired DM entry counts as the owner, never a group or channel,
   // and with several entries the alert is not sent (a guess would reach a
   // stranger). The reason is logged, so a skipped alert is visible.
-  const owner = resolveAlertOwnerChat(undefined, CHANNEL_CHAT_ID, CHANNEL_PROVIDER)
+  const owner = resolveAlertDeliveryChat(undefined, CHANNEL_CHAT_ID, CHANNEL_PROVIDER)
   // The skipped send gets its delivery line here, ahead of the branch below,
   // which stays as it is (card 3ed09d25 extends that branch).
   if (!CHANNEL_TOKEN || !owner.chatId) logAlertDelivery(meta, 'owner', 'skipped')
@@ -380,7 +496,7 @@ export const notifyTelegram = notifyChannel
 // recovery path must never depend on, or be noisy about, Telegram being wired.
 export async function notifySecurityEvent(text: string): Promise<void> {
   // Silent when NEITHER channel is configured; a Slack-only install still gets it.
-  const hasTelegram = !!CHANNEL_TOKEN && !!resolveAlertOwnerChat(undefined, CHANNEL_CHAT_ID, CHANNEL_PROVIDER).chatId
+  const hasTelegram = !!CHANNEL_TOKEN && !!resolveAlertDeliveryChat(undefined, CHANNEL_CHAT_ID, CHANNEL_PROVIDER).chatId
   if (!hasTelegram && !(await slackTargetFor('owner'))) return
   try {
     await notifyOwner(text)
@@ -389,24 +505,143 @@ export async function notifySecurityEvent(text: string): Promise<void> {
   }
 }
 
+/** The targets sendOwnerPrivate tries, and ownerPrivateRoute reads without sending: one computation for both. */
+async function privateTargets(setting: SettingFn) {
+  const configured = (await slackTargetFor('owner', setting)).trim().replace(/^#/, '')
+  const slackFirst = !!configured
+  // A D... id is a one-to-one DM channel (the owner's notification DM on most installs): posted to directly. Opening
+  // the DM by user id instead needs conversations.open (im:write), which a bot may lack (measured on this host:
+  // missing_scope). Any other target (a channel name or C/G id) is never used: the DM by user id is.
+  const slackTarget = /^D[A-Z0-9]{6,}$/.test(configured) ? configured : 'dm'
+  const noTelegramAfterSlack = slackFirst && setting('NOTIFY_TELEGRAM_FALLBACK') === '0'
+  const telegramOn = CHANNEL_PROVIDER === 'telegram' && !!CHANNEL_TOKEN
+  const owner = resolveAlertDeliveryChat(undefined, CHANNEL_CHAT_ID, CHANNEL_PROVIDER)
+  const telegramChat = telegramOn && owner.chatId && /^[1-9]\d*$/.test(owner.chatId) ? owner.chatId : ''
+  return { slackFirst, slackTarget, noTelegramAfterSlack, telegramOn, owner, telegramChat }
+}
+
+/** Why there is no private chat for the reset code (PWRESETPATH1205); never a chat id. */
+export type ResetPathReason = 'several_private_chats' | 'no_private_chat' | 'group_chat' | 'no_channel'
+export type OwnerPrivateRoute = { ok: true; via: 'slack' | 'telegram' } | { ok: false; reason: ResetPathReason }
+
+/**
+ * PWRESETPATH1205 (customer case JUDITBRIDGEPW1205): where sendOwnerPrivate would send the password reset code, or why
+ * it has nowhere to, computed WITHOUT sending anything: the same targets in the same order. It cannot see what only a
+ * send shows (a Slack API error, a D... channel someone else writes in), so `ok` means "a private chat is set up", not
+ * "the code will arrive". The reason comes from the owner-chat resolver: the installer's "0" placeholder with two or
+ * more people paired in a private chat (it refuses to guess), no private pairing at all (groups only, or nobody), a
+ * group named as the owner's chat (a negative id), or no channel the code may use.
+ */
+export async function ownerPrivateRoute(deps: { slackReady?: (target: string, ownerUserId: string) => boolean } = {}): Promise<OwnerPrivateRoute> {
+  let setting: SettingFn
+  try { setting = await loadSetting() } catch { return { ok: false, reason: 'no_channel' } }
+  const { slackFirst, slackTarget, noTelegramAfterSlack, telegramOn, owner, telegramChat } = await privateTargets(setting)
+  let slackReady = false
+  try {
+    const ready = deps.slackReady ?? (await import('./slack-notify.js')).slackSendReady
+    slackReady = ready(slackTarget, setting('SLACK_OWNER_USER_ID'))
+  } catch { /* no Slack module: no Slack route */ }
+  const telegramUsable = !!telegramChat && !noTelegramAfterSlack
+  if (slackFirst && slackReady) return { ok: true, via: 'slack' }
+  if (telegramUsable) return { ok: true, via: 'telegram' }
+  if (slackReady) return { ok: true, via: 'slack' }
+  if (!telegramOn || noTelegramAfterSlack) return { ok: false, reason: 'no_channel' }
+  if (owner.chatId?.startsWith('-')) return { ok: false, reason: 'group_chat' }
+  const why = owner.chatId === null ? owner.reason : ''
+  // The resolver's own wording (owner-chat.ts soleDmOwner); owner-reset-path.test.ts runs its real output through here.
+  if (/ \d+ DM entries, refusing to guess/.test(why)) return { ok: false, reason: 'several_private_chats' }
+  if (/no DM entry|no readable access\.json/.test(why)) return { ok: false, reason: 'no_private_chat' }
+  return { ok: false, reason: 'no_channel' }
+}
+
+/**
+ * DASHUSERGATE1123: a message that carries a secret meant for the owner alone (the password reset code). Unlike
+ * notifyOwner it goes ONLY to a private one-to-one chat with the owner and has no other way out:
+ *   - Slack: the owner's DM only: NOTIFY_SLACK_TARGET when it is a DM channel id (D...), else the DM opened by the
+ *     owner's user id ('dm'); a channel target is never used;
+ *   - Telegram: only the resolved owner chat, and only a private one (a positive chat id; groups are negative);
+ *   - never the Gromzo relay (it hands the text to the main agent's inbox) and never the "undelivered" signal (it
+ *     quotes the text to an agent sink).
+ * The order follows the owner's choice: Slack first when NOTIFY_SLACK_TARGET is set, else Telegram; the other is the
+ * fallback, unless NOTIFY_TELEGRAM_FALLBACK=0 keeps Telegram out after Slack. Never throws, never logs the text.
+ */
+export async function sendOwnerPrivate(
+  text: string,
+  deps: {
+    send?: typeof SendSlack
+    telegram?: (chatId: string, text: string) => Promise<boolean>
+    verdict?: (channel: string, owner: string | null) => Promise<'ok' | 'foreign' | 'unknown'>
+    drift?: (current: string) => Promise<boolean>
+  } = {},
+): Promise<{ sent: true; via: 'slack' | 'telegram' } | { sent: false; reason: 'no_private_channel' | 'failed' }> {
+  let setting: SettingFn
+  try { setting = await loadSetting() } catch { return { sent: false, reason: 'failed' } }
+  const { slackFirst, slackTarget, noTelegramAfterSlack, telegramChat } = await privateTargets(setting)
+  let tried = false
+  const viaSlack = async (): Promise<boolean> => {
+    try {
+      const sn = await import('./slack-notify.js')
+      const send = deps.send ?? sn.sendSlackNotification
+      if (slackTarget !== 'dm') {
+        // The same two checks as the owner's approval DM (sendOwnerSlack): a target changed around the settings route
+        // is announced first, and a D... channel someone other than the owner writes in is never used for the code.
+        await (deps.drift ?? noticeTargetDrift)(slackTarget)
+        const owner = sn.resolveOwnerUserId(setting('SLACK_OWNER_USER_ID'), (() => {
+          try { const f = `${sn.mainSlackStateDir()}/access.json`; return existsSync(f) ? readFileSync(f, 'utf-8') : null } catch { return null }
+        })())
+        if ((await (deps.verdict ?? sn.ownerDmVerdict)(slackTarget, owner)) === 'foreign') {
+          tried = true
+          logger.error({ channel: slackTarget }, 'owner private message NOT sent: someone other than the owner writes in that Slack DM (NOTIFY_SLACK_TARGET)')
+          return false
+        }
+      }
+      const r = await send(slackTarget, markIfTestRun(text), { ownerUserId: setting('SLACK_OWNER_USER_ID'), raw: true })
+      if (r.ok) return true
+      // no_slack_token / unresolved_target: Slack is not set up for a DM here, which is not a failed try.
+      if (!/^(no_slack_token|unresolved_target)/.test(r.error ?? '')) tried = true
+      logger.warn({ error: r.error }, 'owner private message: Slack DM not sent')
+      return false
+    } catch (err) {
+      tried = true
+      logger.warn({ err: err instanceof Error ? err.message : String(err) }, 'owner private message: Slack DM threw')
+      return false
+    }
+  }
+  const viaTelegram = async (): Promise<boolean> => {
+    if (!telegramChat) return false
+    tried = true
+    try {
+      if (deps.telegram) return await deps.telegram(telegramChat, text)
+      return (await sendToChat(telegramChat, text, 'owner', { recipient: 'owner' })).sent
+    } catch {
+      return false
+    }
+  }
+  if (slackFirst) {
+    if (await viaSlack()) return { sent: true, via: 'slack' }
+    if (!noTelegramAfterSlack && (await viaTelegram())) return { sent: true, via: 'telegram' }
+  } else {
+    if (await viaTelegram()) return { sent: true, via: 'telegram' }
+    if (await viaSlack()) return { sent: true, via: 'slack' }
+  }
+  return { sent: false, reason: tried ? 'failed' : 'no_private_channel' }
+}
+
 /**
  * APPROVALSLACK1030 (Samu 66026): NOTIFY_SLACK_TARGET names where the owner's approval requests go (a raw D id is
  * posted to directly). When it changes, the OLD target is told, so a change made around the gate (a text brake) is
  * still seen where the owner was reading. Never throws; logged either way. Exported for tests.
  */
-export async function announceSlackTargetChange(oldTarget: string, newTarget: string, opts: { send?: typeof SendSlack; now?: Date } = {}): Promise<{ sent: boolean; reason?: string }> {
+export async function announceSlackTargetChange(oldTarget: string, newTarget: string, opts: { send?: typeof SendSlack; now?: Date; lang?: 'hu' | 'en' } = {}): Promise<{ sent: boolean; reason?: string }> {
   const before = oldTarget.trim()
   const after = newTarget.trim()
   if (!before) return { sent: false, reason: 'no_old_target' }
   if (before === after) return { sent: false, reason: 'unchanged' }
   try {
-    const { APP_TZ } = await import('./config.js')
-    const when = (opts.now ?? new Date()).toLocaleString('hu-HU', { timeZone: APP_TZ })
-    const text = [
-      `[FIGYELEM] A gazda-értesítések és jóváhagyás-kérések Slack-célja megváltozott: ${before} -> ${after || '(nincs)'} (${when}).`,
-      'Ide ezután nem jönnek a kérések.',
-      'Ha nem te változtattál, a Dashboard -> Beállítások -> NOTIFY_SLACK_TARGET alatt állítsd vissza, és szólj.',
-    ].join('\n')
+    // APPROVALTAGEN1108: in the install's approval-text language (the explicit AGENT_TEXT_LANG).
+    const { OWNER_TEXT, formatMoment } = await import('./web/approval-texts.js')
+    const lang = opts.lang ?? (await import('./web/agent-text-lang.js')).approvalTextLang()
+    const text = OWNER_TEXT[lang].targetChanged(before, after, formatMoment(opts.now ?? new Date(), lang))
     const send = opts.send ?? (await import('./slack-notify.js')).sendSlackNotification
     const r = await send(before, text, { raw: true })
     if (r.ok) {
@@ -462,7 +697,7 @@ export async function noticeTargetDrift(
 export async function announceSlackOwnerChange(
   oldSetting: string,
   newSetting: string,
-  opts: { send?: typeof SendSlack; readAccess?: () => string | null; now?: Date } = {},
+  opts: { send?: typeof SendSlack; readAccess?: () => string | null; now?: Date; lang?: 'hu' | 'en' } = {},
 ): Promise<{ sent: boolean; reason?: string }> {
   try {
     const sn = await import('./slack-notify.js')
@@ -476,13 +711,10 @@ export async function announceSlackOwnerChange(
     const after = sn.resolveOwnerUserId(newSetting, access)
     if (!before) return { sent: false, reason: 'no_old_owner' }
     if (before === after) return { sent: false, reason: 'unchanged' }
-    const { APP_TZ } = await import('./config.js')
-    const when = (opts.now ?? new Date()).toLocaleString('hu-HU', { timeZone: APP_TZ })
-    const text = [
-      `[FIGYELEM] A jóváhagyó Slack-azonosító megváltozott: ${before} -> ${after ?? '(nincs)'} (${when}).`,
-      'Mostantól nem a te Slack-reakciód hagyja jóvá a kéréseket.',
-      'Ha nem te változtattál, a Dashboard -> Beállítások -> SLACK_OWNER_USER_ID alatt állítsd vissza, és szólj.',
-    ].join('\n')
+    // APPROVALTAGEN1108: in the install's approval-text language (the explicit AGENT_TEXT_LANG).
+    const { OWNER_TEXT, formatMoment } = await import('./web/approval-texts.js')
+    const lang = opts.lang ?? (await import('./web/agent-text-lang.js')).approvalTextLang()
+    const text = OWNER_TEXT[lang].ownerChanged(before, after, formatMoment(opts.now ?? new Date(), lang))
     const send = opts.send ?? sn.sendSlackNotification
     const r = await send('dm', text, { ownerUserId: before, raw: true })
     if (r.ok) {

@@ -17,9 +17,13 @@
 # store/main-agent-config.json sets `senderRoleGate` (MIOAPPTEAMSRV1025): one
 # session serves the owner and a team chat, and only this session reads the flag.
 #
-# Prints ` --settings "<file>"` (leading space) or nothing when there are no
-# extras and no gate, so the launch line is byte-identical for an install
-# without them. Same file and content as src/web/main-extra-plugins-settings.ts
+# INSTALLDIRTYTREE1103: the launchers pass the PRIMARY plugin id first, so the
+# file always enables the main channel as well. The tracked project
+# settings.json is never written at launch any more (that write reformatted the
+# whole file and left every customer tree dirty).
+#
+# Prints ` --settings "<file>"` (leading space) or nothing when no plugin id and
+# no gate were given. Same file and content as src/web/main-extra-plugins-settings.ts
 # writes (the test compares the two files).
 main_extra_settings_flag() {
   local install_dir="$1"; shift
@@ -67,7 +71,9 @@ if not ids and not policy:
 data = {"enabledPlugins": {i: True for i in ids}}
 if policy:
     # pythonHookCommand() in src/web/agent-scaffold.ts, for this one script.
-    inv = 'python3 "$CLAUDE_PROJECT_DIR/scripts/hooks/sender-role-gate.py" --policy ' + policy
+    inv = 'python3 -I -S "$CLAUDE_PROJECT_DIR/scripts/hooks/sender-role-gate.py" --policy ' + policy
+    # The gate runs through the launcher (failClosedGateRun: gate-run.sh, deadline = hook timeout - 3).
+    run = '/bin/sh "$CLAUDE_PROJECT_DIR/scripts/hooks/gate-run.sh" gate=sender-role-gate.py mark 7 ' + inv
     fail = ("governance-kapu (fail-closed): sender-role-gate.py: a kapu nem 0-val vagy 2-vel lepett ki "
             "(rc=$rc: betoltesi hiba, hianyzo fajl, jel vagy idotullepes). A hivas ezert TILTVA. "
             "Javitas: a kapu fajlja vagy egy fuggosege hibas, a hibauzenet fent.")
@@ -75,8 +81,10 @@ if policy:
             "BLOKKOL. Javitas: telepitsd a python3-at, vagy inditsd ujra a dashboardot.")
     command = ('command -v python3 >/dev/null 2>&1 || { echo "%s" >&2; exit 2; }; '
                'if command -v timeout >/dev/null 2>&1; then timeout -k 1 8 %s; else %s; fi; rc=$?; '
-               '[ "$rc" = 0 ] || [ "$rc" = 2 ] || { echo "%s" >&2; exit 2; }; exit "$rc"' % (miss, inv, inv, fail))
-    data["hooks"] = {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": command, "timeout": 10}]}]}
+               '[ "$rc" = 0 ] || [ "$rc" = 2 ] || { echo "%s" >&2; exit 2; }; exit "$rc"' % (miss, run, run, fail))
+    # HOOKONFAILURE1203: gateHookHandler() in src/web/agent-scaffold.ts, same keys in the same order.
+    data["hooks"] = {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": command, "timeout": 10,
+                                                                 "onFailure": "block"}]}]}
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".main-extra-", suffix=".tmp")
 with os.fdopen(fd, "w") as f:
     json.dump(data, f, indent=2)
@@ -84,4 +92,25 @@ with os.fdopen(fd, "w") as f:
 os.replace(tmp, path)
 PYEOF
   printf ' --settings "%s"' "$file"
+}
+
+# main_disallowed_tools_flag <install_dir>: the main agent's share of AGENT_DISALLOWED_TOOLS (the sub-agents get it
+# in agent-process.ts disallowedToolsFlag). Filtered to the same closed list as src/config-registry.ts
+# DISABLEABLE_TOOLS. Prints ` --disallowedTools 'A,B'` (leading space) or nothing.
+# shortcut: reads only the dashboard override (store/config-overrides.json), not .env; add .env if a key ever lives there.
+main_disallowed_tools_flag() {
+  local list
+  list="$(python3 -I -c 'import json, re, sys
+ok = ["Artifact", "Workflow", "SendFeedback", "ReportFindings", "ScheduleWakeup"]
+try:
+    v = str(json.load(open(sys.argv[1])).get("AGENT_DISALLOWED_TOOLS", ""))
+except Exception:
+    v = ""
+seen = []
+for t in re.split(r"[\s,]+", v):
+    if t in ok and t not in seen:
+        seen.append(t)
+print(",".join(seen))' "$1/store/config-overrides.json" 2>/dev/null)"
+  [ -n "$list" ] && printf " --disallowedTools '%s'" "$list"
+  return 0
 }

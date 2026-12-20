@@ -20,6 +20,10 @@ collect_bash_body / collect_mcp_body moved here VERBATIM from
 outgoing-copy-gate.py (behavior-neutral; parity proven byte-for-byte against a
 golden captured from the pre-move code -- scripts/__tests__/email-extract-parity.test.py).
 """
+# EMAILGATEPY39-1104: the hooks run under the PATH's python3, which is 3.9 on a Mac without Homebrew python. A
+# `str | None` annotation is evaluated at def time before 3.10 and raised a TypeError on import, so the approval gate
+# denied every send and the credential gate every call. Deferred annotations keep them plain strings.
+from __future__ import annotations
 import hashlib
 import html
 import json
@@ -152,6 +156,9 @@ def _payload_text(data: str, raw: str):
     return ("\n".join(got), None)
 
 
+_MCP_BODY_FIELDS = ("body", "text", "html", "htmlBody", "message", "subject", "content", "forwardText")
+
+
 def collect_mcp_body(tool_input: dict, tool_name: str = ""):
     # By NAME when the caller knows it (MS365MAIL1024 round 2): a non-Graph tool
     # with an object body keeps the flat read, and a Graph tool without a Graph
@@ -159,8 +166,7 @@ def collect_mcp_body(tool_input: dict, tool_name: str = ""):
     # callers that have no name (collect_email_envelope's Bash path passes "").
     if (is_ms365_tool(tool_name) if tool_name else is_ms365_shaped(tool_input)):
         return ms365_text(tool_input)
-    fields = ("body", "text", "html", "htmlBody", "message", "subject", "content", "forwardText")
-    got = [str(tool_input[f]) for f in fields if tool_input.get(f)]
+    got = [str(tool_input[f]) for f in _MCP_BODY_FIELDS if tool_input.get(f)]
     return "\n".join(got)
 
 # --- recipients (new in PR1; consumed by the PR2 approval gate) --------------
@@ -256,6 +262,107 @@ def collect_bash_attachments(cmd: str):
     return (html, atts, None)
 
 
+_MCP_INLINE_KEYS = frozenset({"filename", "mimeType", "content"})
+_MCP_ATTACH_MAX = 50 * 1024 * 1024  # above any mail provider's limit; a bigger "file" is not a letter
+_MCP_ATTACH_HINT = ("-- adj meg abszolut, olvashato fajlutat, vagy filename/mimeType/content objektumot "
+                    "a csatolmany tartalmaval")
+
+
+def mcp_attachments(value):
+    """(attachments, unreadable_reason) for an MCP tool's `attachments` field, in
+    the Bash path's {"name", "sha256", "size"} shape. A dict item must be the
+    inline form (keys within filename/mimeType/content, a string content) and is
+    hashed as canonical JSON, so any field change re-anchors; a dict naming a
+    path, URL or Drive id would anchor the reference, not the bytes, and the file
+    could be swapped after the approval. A string item is an absolute path to a
+    regular file, hashed by content. Any other shape is not approximated -- the
+    caller denies."""
+    if value in (None, [], ""):
+        return [], None
+    if not isinstance(value, list):
+        return [], f"az attachments nem lista ({type(value).__name__}) {_MCP_ATTACH_HINT}"
+    atts = []
+    for item in value:
+        if isinstance(item, dict):
+            if set(item) - _MCP_INLINE_KEYS or not isinstance(item.get("content"), str):
+                return [], f"a csatolmany-objektum nem inline alak (kulcsok: {sorted(item)[:6]}) {_MCP_ATTACH_HINT}"
+            data = json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            name = str(item.get("filename") or "")
+        elif isinstance(item, str) and os.path.isabs(os.path.expanduser(item)):
+            path = os.path.expanduser(item)
+            # isfile: a FIFO or /dev/zero would hang or exhaust the hook
+            if not os.path.isfile(path):
+                return [], f"a csatolmany nem letezo vagy nem kozonseges fajl ({path}) {_MCP_ATTACH_HINT}"
+            try:
+                if os.path.getsize(path) > _MCP_ATTACH_MAX:
+                    return [], f"a csatolmany tul nagy ({path}, > {_MCP_ATTACH_MAX} bajt)"
+                with open(path, "rb") as fh:
+                    data = fh.read()
+            except OSError as exc:
+                return [], f"a csatolmany nem olvashato ({path}: {exc}) {_MCP_ATTACH_HINT}"
+            name = os.path.basename(path)
+        else:
+            return [], f"a csatolmany nem abszolut ut es nem objektum ({str(item)[:60]!r}) {_MCP_ATTACH_HINT}"
+        atts.append({"name": name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)})
+    atts.sort(key=lambda a: (a["name"], a["sha256"]))
+    return atts, None
+
+
+# vendor/gmail-mcp-fork InlineImageSchema (src/tools.ts): {cid, path | content, contentType?, filename?}.
+_MCP_IMAGE_KEYS = frozenset({"cid", "path", "content", "contentType", "filename"})
+_MCP_IMAGE_HINT = ("-- egy inlineImages elem: cid + abszolut fajlut (path), VAGY cid + base64 content + "
+                   "contentType, mas kulcs nelkul")
+
+
+def mcp_inline_images(value):
+    """(images, unreadable_reason) for the vendored Gmail MCP's `inlineImages`,
+    with the mcp_attachments rules: a `content` item is hashed as canonical JSON
+    (every field); a `path` item must be an absolute regular file, hashed by
+    content, the MCP attaching it as it is at send time. Each image is
+    {"cid", "name", "sha256", "size"} plus "content_type" when given: the cid is
+    the htmlBody reference it answers, the name the MCP's own default (filename,
+    else the path's basename, else the cid). Any other shape -> the caller denies."""
+    if value in (None, [], ""):
+        return [], None
+    if not isinstance(value, list):
+        return [], f"az inlineImages nem lista ({type(value).__name__}) {_MCP_IMAGE_HINT}"
+    imgs = []
+    for item in value:
+        if (not isinstance(item, dict) or set(item) - _MCP_IMAGE_KEYS
+                or not all(isinstance(v, str) for v in item.values()) or not item.get("cid")
+                or ("path" in item) == ("content" in item) or not (item.get("path") or item.get("content"))):
+            keys = sorted(item)[:6] if isinstance(item, dict) else type(item).__name__
+            return [], f"az inlineImages elem nem ismert alak ({keys}) {_MCP_IMAGE_HINT}"
+        if "content" in item:
+            data = json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            name = item.get("filename") or item["cid"]
+        else:
+            path = item["path"]  # no expanduser: the MCP (node fs) reads the string as is
+            if not os.path.isabs(path) or not os.path.isfile(path):
+                return [], f"az inlineImages path nem abszolut, letezo, kozonseges fajl ({path[:80]}) {_MCP_IMAGE_HINT}"
+            try:
+                if os.path.getsize(path) > _MCP_ATTACH_MAX:
+                    return [], f"az inlineImages fajl tul nagy ({path}, > {_MCP_ATTACH_MAX} bajt)"
+                with open(path, "rb") as fh:
+                    data = fh.read()
+            except OSError as exc:
+                return [], f"az inlineImages fajl nem olvashato ({path}: {exc}) {_MCP_IMAGE_HINT}"
+            name = item.get("filename") or os.path.basename(path)
+        img = {"cid": item["cid"], "name": name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+        if item.get("contentType"):
+            img["content_type"] = item["contentType"]
+        imgs.append(img)
+    imgs.sort(key=lambda a: (a["cid"], a["name"], a["sha256"]))
+    return imgs, None
+
+
+# The send fields of vendor/gmail-mcp-fork's SendEmailSchema (src/tools.ts) beyond
+# to/cc/bcc/body/attachments, as their anchor key: each changes the letter (the
+# send-as alias, the content type, the thread it lands in).
+MCP_OPTIONAL_FIELDS = (("from", "from"), ("mimeType", "mime_type"),
+                       ("threadId", "thread_id"), ("inReplyTo", "in_reply_to"))
+
+
 # The claude.ai Gmail connector's send-shaped tools (mcp__claude_ai_Gmail__*):
 # no "send_email" in the name, so the name-based test above never saw them.
 # Kept for importers; the gates classify with classify_mail_tool below, which
@@ -340,6 +447,18 @@ _MS365_DRAFT_SUFFIXES = ("create_draft_email", "create_shared_mailbox_draft", "c
 MAIL_TOOL_KINDS = ("send_email", "connector_send", "send_draft", "manage_email", "draft")
 
 
+def is_email_messages_mux(tool_name):
+    """Is this the `email` MCP server's `messages` multiplexer? (EMAILMESSAGESMUX1108)
+
+    Deliberately narrow: the name must END in `email__messages`, i.e. the tool is
+    `messages` on a server whose name ends in `email`. A bare `messages` suffix
+    would also claim a chat server's tool (mcp__slack__messages) and fail-close
+    it, and this gate's job is letters.
+    """
+    n = str(tool_name or "").lower().replace("-", "_")
+    return n.endswith("email__messages")
+
+
 def classify_mail_tool(tool_name):
     """Classify a (possibly prefixed, qualified) tool name. Strictest kind
     first, so a name that fits two kinds lands in the one that gates harder."""
@@ -361,6 +480,14 @@ def classify_mail_tool(tool_name):
     if n.endswith("send_draft"):
         return "send_draft"
     if n.endswith("manage_email"):
+        return "manage_email"
+    # EMAILMESSAGESMUX1108: the `email` MCP server's `messages` tool is a second
+    # multiplexer (search/read/mark/move/new/reply/forward), so it is gated like
+    # manage_email and its OPERATION decides. The test is deliberately narrow --
+    # the name must end in `email__messages`, i.e. the tool is `messages` on a
+    # server whose name ends in `email` -- because a bare `messages` suffix would
+    # also claim a chat server's tool (mcp__slack__messages) and fail-close it.
+    if is_email_messages_mux(n):
         return "manage_email"
     if n.endswith(_MS365_DRAFT_SUFFIXES):
         return "draft"
@@ -761,6 +888,16 @@ HARDER_SEND_FIELDS = frozenset(
     {"account", "to", "cc", "subject", "body", "reply_to_uid", "reply_folder", "body_format"})
 
 
+# The input fields the flat path anchors for a reply_all / forward TOOL (mcp_op),
+# including the Gmail MCP fields of PR #3247 (MCP_OPTIONAL_FIELDS, inlineImages).
+# Any other key (an `id` naming the original) changes the letter without changing
+# the anchor, so its presence is fail-closed: an allow-list, because the claude.ai
+# connector's schema is not available locally.
+CONNECTOR_OP_FIELDS = frozenset(
+    {"to", "cc", "bcc", "messageId", "replyAll", "attachments", "inlineImages", *_MCP_BODY_FIELDS,
+     *(field for field, _ in MCP_OPTIONAL_FIELDS)})
+
+
 def is_harder_mail_tool(tool_name) -> bool:
     """A harder-mail letter tool: a send by its suffix, or any tool of the
     harder-mail server (its create_draft is a generic name another MCP may
@@ -870,13 +1007,19 @@ def collect_email_envelope(tool_name: str, tool_input: dict):
     """PR2 entry point: one dict for the recipient+content hash anchor (to/cc/bcc/text), built from the
     SAME collectors the copy gate runs (no second extraction implementation).
     Returns {"to", "cc", "bcc", "text", "unreadable_reason"}; text is the combined
-    subject+body exactly as the copy gate audits it. On the Bash path the dict
-    also carries "html_sha256" and "attachments" when the command names them
-    (EMAILHTMLHORGONY929). The CALLER decides policy
+    subject+body exactly as the copy gate audits it. Optional keys, each only when
+    present: "html_sha256" (Bash --html, EMAILHTMLHORGONY929), "attachments" (Bash
+    --attach or MCP attachments), and on the MCP path "message_id", "reply_all" and
+    "mcp_op" (LEVELKAPUGOOGLE1201) plus the harder-mail fields. The CALLER decides policy
     (e.g. an empty recipient list on a send is itself grounds to deny)."""
     html_sha256, attachments, harder = None, [], {}
     # A prefixed name (mcp__gmail__v2_reply_all) is extracted like the bare one.
-    if classify_mail_tool(tool_name) in ("send_email", "connector_send"):
+    # The `email__messages` multiplexer carries the envelope FLAT (to, cc, bcc,
+    # subject, body), exactly like a send_email tool, so it is read on the flat
+    # path. Without this it would land in the `else` branch below and every send
+    # on it would be denied as "not a mail tool" -- safe, but unusable: no
+    # approval could ever let the letter through (EMAILMESSAGESMUX1108).
+    if classify_mail_tool(tool_name) in ("send_email", "connector_send") or is_email_messages_mux(tool_name):
         ti = tool_input if isinstance(tool_input, dict) else {}
         if ms365_tool_kind(tool_name) == "send":
             # A Graph send, decided by NAME alone (MS365MAIL1024 round 2): a non-Graph
@@ -895,8 +1038,37 @@ def collect_email_envelope(tool_name: str, tool_input: dict):
         # the addresses: an approval for one message cannot answer another.
         if not to and ti.get("messageId"):
             to = [f"messageId:{ti['messageId']}"]
+        # LEVELKAPUGOOGLE1201: a forward names its original AND a `to`, and the
+        # original was not in the anchor, so an approval for forwarding m1 also
+        # forwarded m2; reply_all reaches more people than reply, and an MCP
+        # attachment went out unhashed. Each joins the canon only when present.
+        elif ti.get("messageId"):
+            harder["message_id"] = str(ti["messageId"])
+        if ti.get("replyAll") is not None and ti.get("replyAll") is not False:
+            harder["reply_all"] = str(ti["replyAll"])  # a string, like every other optional anchor field
+        # The reply_all / forward TOOL is another letter than a reply with the same
+        # messageId and body; reply and send_message keep their anchors.
+        op = re.search(r"(reply_all|forward)$", str(tool_name).lower().replace("-", "_"))
+        if op:
+            harder["mcp_op"] = op.group(1)
+            unknown = sorted(k for k, v in ti.items() if k not in CONNECTOR_OP_FIELDS and v not in (None, ""))
+            if unknown:
+                reason = (f"a hivasban a horgony altal nem fedett mezo van ({', '.join(unknown)}) -- "
+                          "egy ilyen mezo a levelet a horgony valtozasa nelkul valtoztatna meg")
+        if not reason:
+            attachments, reason = mcp_attachments(ti.get("attachments"))
+        # PR #3247 review: an inlineImages file went out unanchored and unshown;
+        # it and the send-as/content-type/thread fields join only when present.
+        if not reason:
+            images, reason = mcp_inline_images(ti.get("inlineImages"))
+            if images:
+                harder["inline_images"] = images
+        for field, key in MCP_OPTIONAL_FIELDS:
+            if ti.get(field) not in (None, ""):
+                harder[key] = str(ti[field])
         if is_harder_mail_tool(tool_name):
-            to, reason, harder = _harder_send_envelope(ti, to, reason)
+            to, reason, extra = _harder_send_envelope(ti, to, reason)
+            harder.update(extra)
     elif tool_name == "Bash":
         cmd = str((tool_input or {}).get("command") or "") if isinstance(tool_input, dict) else ""
         text, reason = collect_bash_body(cmd)

@@ -6,9 +6,9 @@
 # gets the message and two agents can wait on each other forever. The /api/messages router itself is
 # fine (HTTP 200 + a message id); the bug is that the SENDER never checks the result. This helper checks
 # the HTTP status AND the returned message id, and RETRIES on failure. A message counts as sent only
-# when an id came back.
+# when an id came back and the server did not mark it held.
 #
-# Usage:  bash scripts/agent-msg.sh [--priority high|normal] <from> <to> "<content>"
+# Usage:  bash scripts/agent-msg.sh [--unblocks] [--priority high|normal] <from> <to> "<content>"
 #   content: plain text (quotes / newlines OK) -- the body is built with json.dumps (no quoting pitfalls).
 #   has no quoting pitfalls. The SHELL side does, and it fails SILENTLY:
 #
@@ -35,6 +35,7 @@
 #     echo "<long text>" | bash scripts/agent-msg.sh <from> <to> -
 # Output: success -> "OK id=<n> queue=<depth> (~<n> min)"; failure -> "FAIL <reason>"
 #         + a line in store/agent-msg-failures.log, exit 1.
+#         held by pair budget -> "HELD id=<n> ...", exit 5, no retry.
 #   The queue fields come from the POST response: a message is accepted instantly
 #   but only DELIVERED into an idle gap in the recipient's pane, which on a busy
 #   agent was measured at 80+ minutes. "queue=" is the recipient's pending count
@@ -52,6 +53,15 @@
 #     and a stderr NOTICE says DOWNGRADED. The switch goes BEFORE <from>; an empty value, or the switch
 #     anywhere else (after the sender, the recipient or the content), also fails here, before anything
 #     is sent.
+#   --unblocks (UNBLOCKS925): the MAIN agent's one named case for reaching a BUSY pane: the message
+#     releases a blocker of the recipient's current work (an approval, a credential, a decision it is
+#     waiting on). The server stores affects_current_work = 'unblocks'; the router then types a SHORT
+#     notice (not the full text) without waiting for an idle pane. Any sender other than the main agent
+#     gets a 400 from the server. It is never inferred from the text. The switch goes FIRST, before
+#     --priority and <from>; anywhere else it fails here, before anything is sent.
+#     The server requires the same key as urgent delivery: a FULL device key listed in
+#     MESSAGE_URGENT_DEVICE_IDS. Point MARVEEN_TOKEN_FILE at that key's file; the shared dashboard
+#     token gets a 403 and nothing is stored.
 #
 # LOG FORMAT, store/agent-msg-failures.log (tab-separated, one line per failure):
 #   <YYYY-MM-DD HH:MM:SS>  FAIL  from=<a>  to=<b>  url=<endpoint>  http=<code>  resp=<first 200 bytes>
@@ -88,6 +98,8 @@ URL="${API_BASE}/api/messages"
 LOG="$BASE/store/agent-msg-failures.log"
 ACCENT_LOG="$BASE/store/agent-msg-accent.log"   # GG fork: ekezet-kapu utolagos nyoma
 
+UNBLOCKS=0
+if [ "${1:-}" = "--unblocks" ]; then UNBLOCKS=1; shift; fi
 PRIORITY=""; PRIORITY_GIVEN=0
 case "${1:-}" in
   --priority) PRIORITY_GIVEN=1; PRIORITY="${2:-}"; if [ "$#" -ge 2 ]; then shift 2; else shift; fi ;;
@@ -102,6 +114,7 @@ fi
 for arg in "$@"; do
   case "$arg" in
     --priority|--priority=*) echo "FAIL: --priority goes before <from>: agent-msg.sh [--priority high|normal] <from> <to> <content>; nothing was sent"; exit 1 ;;
+    --unblocks) echo "FAIL: --unblocks goes first, before <from>: agent-msg.sh [--unblocks] [--priority high|normal] <from> <to> <content>; nothing was sent"; exit 1 ;;
   esac
 done
 FROM="${1:?from required}"; TO="${2:?to required}"; C="${3:?content required (or - for STDIN)}"
@@ -243,9 +256,10 @@ PYGATE
   [ -n "$ACCENT_WARN" ] && printf '%s\n' "$ACCENT_WARN" >&2
 fi
 
-BODY="$(FROM="$FROM" TO="$TO" C="$C" P="$PRIORITY" python3 -c 'import json,os
+BODY="$(FROM="$FROM" TO="$TO" C="$C" P="$PRIORITY" U="$UNBLOCKS" python3 -c 'import json,os
 d={"from":os.environ["FROM"],"to":os.environ["TO"],"content":os.environ["C"]}
 if os.environ.get("P"): d["priority"]=os.environ["P"]
+if os.environ.get("U")=="1": d["affects_current_work"]="unblocks"
 print(json.dumps(d))')"
 
 attempt=0; max=3; CODE=""; ID=""
@@ -269,21 +283,22 @@ while [ "$attempt" -lt "$max" ]; do
   # `read` cannot shift the warning text into it. The delay is rounded UP to at
   # least one minute: a 20-second median printed as "~0 min" would read as
   # "instant", the same lie a NULL flattened to 0 would tell.
-  read -r ID DEPTH MINS QUEUED WARN <<EOF
+  read -r ID DEPTH MINS QUEUED HELD WARN <<EOF
 $(printf '%s' "$JSON" | python3 -c 'import sys,json,math
 try:
   d=json.load(sys.stdin)
   if not isinstance(d,dict): d={}
 except Exception:
   d={}
-q=d.get("queue") if isinstance(d.get("queue"),dict) else {}
+held=d.get("held") is True
+q={} if held else (d.get("queue") if isinstance(d.get("queue"),dict) else {})
 depth=q.get("queueDepth")
 delay=q.get("estimatedDelaySec")
 depth="-" if not isinstance(depth,int) or isinstance(depth,bool) else str(depth)
 mins="-" if not isinstance(delay,(int,float)) or isinstance(delay,bool) else str(max(1,math.ceil(delay/60)))
-w=" ".join(str(d.get("warning","")).split())
+w=" ".join(str((d.get("reason","") or "") if held else d.get("warning","")).split())
 qd="Q" if d.get("queued") is True else "-"
-print((d.get("id","") or "-"), depth, mins, qd, w)' 2>/dev/null)
+print((d.get("id","") or "-"), depth, mins, qd, "H" if held else "-", w)' 2>/dev/null)
 EOF
   [ "$ID" = "-" ] && ID=""
   # GG fork: a VEGPONT sajat ekezet-figyelmeztetese a valasz accentWarning mezojeben
@@ -310,6 +325,12 @@ except Exception:
     fi
     [ -n "${ACCENT_WARN:-}" ] && printf '%s\tACCENT\tfrom=%s\tto=%s\tid=%s\t%s\n' \
       "$(date '+%Y-%m-%d %H:%M:%S')" "$FROM" "$TO" "$ID" "$ACCENT_WARN" >> "$ACCENT_LOG" 2>/dev/null || true
+    # A held row is persisted as failed and will never be delivered. This is a
+    # terminal answer, not a transport error: retrying creates another held row.
+    if [ "${HELD:-}" = "H" ]; then
+      echo "HELD id=$ID${WARN:+ reason=$WARN} (not queued for delivery; do not automatically retry)"
+      exit 5
+    fi
     # "OK id=<n>" stays the prefix: callers and docs grep for it.
     LINE="OK id=$ID"
     [ -n "${DEPTH:-}" ] && LINE="$LINE queue=$DEPTH"

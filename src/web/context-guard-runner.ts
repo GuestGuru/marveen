@@ -1,10 +1,13 @@
+import { contextGuardSupportsEngine } from '../context-guard.js'
+import { readAgentEngineConfigSafe } from './agent-config.js'
 import { statSync, readFileSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, relative } from 'node:path'
+import { homedir } from 'node:os'
 import { logger } from '../logger.js'
-import { MAIN_AGENT_ID, PROJECT_ROOT } from '../config.js'
-import { hardRestartMarveenChannels, lastMainRespawnAt, MARVEEN_POST_RESPAWN_GRACE_MS, markAgentRestartPending } from './channel-monitor.js'
+import { BOT_NAME, MAIN_AGENT_ID, PROJECT_ROOT } from '../config.js'
+import { hardRestartMarveenChannels, lastMainRespawnAt, MARVEEN_POST_RESPAWN_GRACE_MS, markAgentRestartPending, readConfiguredMainModel } from './channel-monitor.js'
 import { shouldDeferForRecentRespawn } from './stuck-tool-call-watcher.js'
-import { listAgentNames, listAllAgentNames, agentDir, readAgentModel, readAgentRemoteHost, readAgentWorksourceChannel } from './agent-config.js'
+import { listAgentNames, listAllAgentNames, agentDir, readAgentModel, readAgentRemoteHost, readAgentWorksourceChannel, readAgentCustomProvider, readAgentCustomProviderContextTokens } from './agent-config.js'
 import { configDirFor } from './main-transcript-root.js'
 import {
   agentRunState,
@@ -17,11 +20,12 @@ import {
   clearSaturationBannerOverride,
 } from './agent-process.js'
 import { sendSystemDirective } from './system-directive.js'
+import { sendResumeWithDrain } from './resume-queue-drain.js'
 import { deliverWhenReady, RESUME_DELIVERY_OPTIONS } from './resume-delivery.js'
 import { notifyChannel } from '../notify.js'
 import { MAIN_CHANNELS_SESSION } from './main-agent.js'
 import { detectPaneState, hasBackgroundWork, paneShowsContextSaturation, paneShowsContextSaturationHardError } from '../pane-state.js'
-import { readContextTokensFromProjectDir, readActiveModelFromProjectDir, readTranscriptMtimeFromProjectDir, readTranscriptTailFromProjectDir } from './active-model.js'
+import { readContextTokensFromProjectDir, readAutoCompactPointFromProjectDir, readActiveModelFromProjectDir, readTranscriptMtimeFromProjectDir, readTranscriptTailFromProjectDir, readLastTurnActivityMs } from './active-model.js'
 import { readContextGuardConfig } from './context-guard-store.js'
 import { agentHeavyJobs, gateAlive, heavyJobPaths, liveHeavyJobDeps, sessionPanePids, type GatedJob } from './heavy-job-owner.js'
 import {
@@ -54,14 +58,24 @@ import {
 import { localMidnightMs } from '../auto-restart.js'
 import { ownerQuestionHolds } from './open-question.js'
 import { recordRescueFailure, clearRescueFailures } from './rescue-failure-tracker.js'
-import { createAgentMessage, countRestartQueueState } from '../db.js'
+import { createAgentMessage, countRestartQueueState, listKanbanCards, hasOpenInboundQuestion } from '../db.js'
 import {
   decideGuard,
   contextLimitForModel,
+  withLaunchWindowMarker,
+  isKnownContextModel,
   calibrateLimit,
+  capAtCompaction,
+  defaultCompactPoint,
+  parseAutoCompactWindow,
+  compactPointForWindow,
   handoffStaleMinutes,
   applyDailyHandoffSkipSweep,
+  applyPeriodicHandoffSkipSweep,
+  applyTaskCloseSkipSweep,
   DAILY_HANDOFF_REASON_PREFIX,
+  PERIODIC_HANDOFF_REASON_PREFIX,
+  TASK_CLOSE_REASON_PREFIX,
   HANDOFF_RESEND_REASON_PREFIX,
   IDLE_FLUSH_REASON_PREFIX,
   INITIAL_GUARD_STATE,
@@ -77,6 +91,7 @@ import {
   type GuardState,
   type HandoffStaleness,
   type GuardInputs,
+  type PeriodicHandoffRecord,
 } from '../context-guard.js'
 import { whileNotFrozen } from './fleet-freeze.js'
 
@@ -147,7 +162,8 @@ function dropPendingResume(name: string, why: string): void {
  * Returns the re-armed agent names. Exported for the regression test.
  */
 export function restorePendingResumes(nowMs: number): string[] {
-  pendingResumes = readPendingResumes()
+  pendingResumes = Object.fromEntries(Object.entries(readPendingResumes()).filter(([name]) =>
+    contextGuardSupportsEngine(readAgentEngineConfigSafe(name).engine)))
   const { live, expired } = restorableResumeStates(pendingResumes, nowMs)
   let clamped = false
   for (const [name, st] of live) {
@@ -199,6 +215,67 @@ const dailySkipped = new Set<string>()
 function dailyQuestionOpen(name: string): boolean | undefined {
   try { return ownerQuestionHolds(name) }
   catch { return undefined }
+}
+
+// agent name -> the periodic-handoff tier's last-run record (when, and the
+// context size at that time). Same in-memory discipline as lastDailyHandoff:
+// a dashboard restart re-seeds and at worst delays one cycle.
+const lastPeriodicHandoff = new Map<string, PeriodicHandoffRecord>()
+// Agents whose due periodic slot is currently HELD for an open inbound
+// question (see periodicHandoffSkipSweep: held until the question clears, so
+// onSkip logs once per hold). In-memory: a dashboard restart only re-logs.
+const periodicSkipped = new Set<string>()
+
+// agent name -> whether the task-close tier is currently ARMED (a card is, or
+// was, open since the tier last served). In-memory: a dashboard restart
+// forgets it, which at worst drops one close-to-empty edge that happened
+// entirely during the outage -- the safe direction, same as every other
+// in-memory record here.
+const taskCloseArmed = new Map<string, boolean>()
+
+/** Open (in_progress/waiting) kanban card count for the task-close tier, or
+ *  null when unreadable. A read failure must NOT read as "queue empty" --
+ *  that would fire the tier on a DB hiccup -- so the caller treats null as
+ *  "still open" (taskCloseQueueOpen below), the fail-closed direction every
+ *  other optional measurement in this file already takes.
+ *
+ *  The main agent's cards may carry either its id or its display name as the
+ *  assignee (kanban-dispatch.ts canonicalAgentId accepts both), so both are
+ *  counted; the SQL match is already case-insensitive. */
+function openKanbanCardCount(name: string): number | null {
+  try {
+    const assignees = name === MAIN_AGENT_ID && BOT_NAME.toLowerCase() !== name.toLowerCase() ? [name, BOT_NAME] : [name]
+    return assignees.reduce((n, agent) => n + listKanbanCards({ agent, statuses: ['in_progress', 'waiting'] }).length, 0)
+  } catch { return null }
+}
+
+/** The task-close tier's "queue still open" input: an unreadable board counts as open. */
+function taskCloseQueueOpen(name: string): boolean {
+  const n = openKanbanCardCount(name)
+  return n === null || n > 0
+}
+
+/**
+ * Does anything inbound still wait for this agent, for the task-close tier?
+ * Three signals, any of which holds the tier back:
+ *   - the owner's open question by the /clear gate's rule (ownerQuestionHolds,
+ *     the same hold the daily and periodic tiers respect);
+ *   - the owner's last inbound having no outbound after it at all
+ *     (hasOpenInboundQuestion), even once the drain has surfaced it: a queue
+ *     that just drained while the owner's message is still unanswered is not
+ *     a natural pause, it is the agent about to answer;
+ *   - inter-agent messages addressed to it still pending delivery
+ *     (countRestartQueueState): work is about to arrive.
+ * Unlike the daily tier's read (fail-open), a failed read here counts as
+ * "something waits": the tier is an optional refresh with no slot to lose,
+ * and an armed edge simply retries on the next sweep.
+ */
+function taskCloseInboundOpen(name: string): boolean {
+  try {
+    if (ownerQuestionHolds(name)) return true
+    if (hasOpenInboundQuestion(name)) return true
+    return countRestartQueueState(name, 0).pending > 0
+  } catch { return true }
 }
 const remoteSkipLogged = new Set<string>()
 // Agents currently in the banner-vs-measurement mismatch state. The
@@ -448,7 +525,7 @@ export function handoffPrompt(pctRound: number, handoffPath: string): string {
     `[CONTEXT-GUARD] A munkakontextusod ~${pctRound}%-on van -- kritikus. ` +
     `NE folytasd a feladatot. EGYETLEN dolgod ebben a körben: írj HANDOFF.md-t a /handoff skill struktúrája szerint ide: ${handoffPath} ` +
     `(purpose: a folyamatban lévő feladat folytatása friss kontextusban; Goal / Current Progress / What Worked / What Didn't Work / Next Steps szekciók, ` +
-    `konkrét fájl-útvonalakkal és kanban kártya-azonosítókkal). Ha nincs aktív feladatod, írd bele hogy nincs. ` +
+    `konkrét fájl-útvonalakkal és kanban kártya-azonosítókkal; a Next Steps MINDEN tétele mellé írd a kártyája azonosítóját, vagy ha nincs kártyája, azt, hogy "KÁRTYA NÉLKÜL"). Ha nincs aktív feladatod, írd bele hogy nincs. ` +
     `Utána ÁLLJ MEG -- a rendszer friss kontextussal újraindít és a HANDOFF.md-ből folytatod.`
   )
 }
@@ -468,7 +545,7 @@ export function idleFlushHandoffPrompt(tokens: number, idleMinutes: number, hand
     `[CONTEXT-GUARD] Rutin karbantartás, nem vészhelyzet. A sessionöd kontextusa ~${Math.round(tokens / 1000)}k token, ` +
     `és ${idleMinutes} perce nincs benne aktivitás, ezért friss kontextussal indítalak újra -- így olcsóbb és gyorsabb lesz a következő kör. ` +
     `EGYETLEN dolgod: írj HANDOFF.md-t a /handoff skill struktúrája szerint ide: ${handoffPath} ` +
-    `(Goal / Current Progress / What Worked / What Didn't Work / Next Steps, konkrét fájl-útvonalakkal és kanban kártya-azonosítókkal). ` +
+    `(Goal / Current Progress / What Worked / What Didn't Work / Next Steps, konkrét fájl-útvonalakkal és kanban kártya-azonosítókkal; a Next Steps MINDEN tétele mellé írd a kártyája azonosítóját, vagy ha nincs kártyája, azt, hogy "KÁRTYA NÉLKÜL"). ` +
     `Ha nincs félbehagyott feladatod, írd bele hogy nincs -- az is teljes értékű válasz. ` +
     `Utána ÁLLJ MEG; a rendszer újraindít és a HANDOFF.md-ből folytatod.`
   )
@@ -489,7 +566,38 @@ export function dailyHandoffPrompt(atTime: string, handoffPath: string): string 
     `[CONTEXT-GUARD] Ütemezett napi újraindítás (${atTime}), nem vészhelyzet és nem hiba. ` +
     `A sessionöd hamarosan friss kontextussal indul újra, és ami nincs leírva, az nem éli túl. ` +
     `EGYETLEN dolgod ebben a körben: írj HANDOFF.md-t a /handoff skill struktúrája szerint ide: ${handoffPath} ` +
-    `(Goal / Current Progress / What Worked / What Didn't Work / Next Steps, konkrét fájl-útvonalakkal és kanban kártya-azonosítókkal). ` +
+    `(Goal / Current Progress / What Worked / What Didn't Work / Next Steps, konkrét fájl-útvonalakkal és kanban kártya-azonosítókkal; a Next Steps MINDEN tétele mellé írd a kártyája azonosítóját, vagy ha nincs kártyája, azt, hogy "KÁRTYA NÉLKÜL"). ` +
+    `Ha nincs félbehagyott feladatod, írd bele hogy nincs -- az is teljes értékű válasz. ` +
+    `Utána ÁLLJ MEG; a rendszer újraindít és a HANDOFF.md-ből folytatod.`
+  )
+}
+
+/**
+ * Handoff request for the periodic tier. Same honesty rule as the daily
+ * prompt: pct is null for a periodic-only agent, so the only true claim is
+ * that the clock slot came round and the session is about to be refreshed.
+ */
+export function periodicHandoffPrompt(everyMinutes: number, handoffPath: string): string {
+  return (
+    `[CONTEXT-GUARD] Ütemezett, ${everyMinutes} percenkénti frissítés, nem vészhelyzet és nem hiba. ` +
+    `A sessionöd hamarosan friss kontextussal indul újra, és ami nincs leírva, az nem éli túl. ` +
+    `EGYETLEN dolgod ebben a körben: írj HANDOFF.md-t a /handoff skill struktúrája szerint ide: ${handoffPath} ` +
+    `(Goal / Current Progress / What Worked / What Didn't Work / Next Steps, konkrét fájl-útvonalakkal és kanban kártya-azonosítókkal; a Next Steps MINDEN tétele mellé írd a kártyája azonosítóját, vagy ha nincs kártyája, azt, hogy "KÁRTYA NÉLKÜL"). ` +
+    `Ha nincs félbehagyott feladatod, írd bele hogy nincs -- az is teljes értékű válasz. ` +
+    `Utána ÁLLJ MEG; a rendszer újraindít és a HANDOFF.md-ből folytatod.`
+  )
+}
+
+/**
+ * Handoff request for the task-close tier: the agent's kanban queue just
+ * drained, so the prompt says exactly that and nothing about context size.
+ */
+export function taskCloseHandoffPrompt(handoffPath: string): string {
+  return (
+    `[CONTEXT-GUARD] Lezárult az utolsó nyitott kanban-kártyád, és nincs megválaszolatlan bejövő üzeneted: ` +
+    `ez természetes szünet, a sessionöd most friss kontextussal indul újra. Nem vészhelyzet és nem hiba. ` +
+    `EGYETLEN dolgod ebben a körben: írj HANDOFF.md-t a /handoff skill struktúrája szerint ide: ${handoffPath} ` +
+    `(Goal / Current Progress / What Worked / What Didn't Work / Next Steps, konkrét fájl-útvonalakkal és kanban kártya-azonosítókkal; a Next Steps MINDEN tétele mellé írd a kártyája azonosítóját, vagy ha nincs kártyája, azt, hogy "KÁRTYA NÉLKÜL"). ` +
     `Ha nincs félbehagyott feladatod, írd bele hogy nincs -- az is teljes értékű válasz. ` +
     `Utána ÁLLJ MEG; a rendszer újraindít és a HANDOFF.md-ből folytatod.`
   )
@@ -613,18 +721,26 @@ export function resumePrompt(
     base + source + heavyJobResumeText(heavyJobs) +
     `Utána ellenőrizd a kanban tábládat (in_progress kártyák, assignee=${name}) és a hot memóriáidat, ` +
     `és FOLYTASD a megkezdett munkát magadtól. Ne kezdd elölről ami a handoff szerint már kész. ` +
+    // HANDOFFKARTYA1118: a fresh session that continued from the kanban alone
+    // dropped an agreed handoff item that had no card. Only when a handoff exists.
+    (hadHandoff
+      ? `A HANDOFF Next Steps MINDEN tétele teendő akkor is, ha nincs kártyája: ebben az első körben minden kártya nélküli tételre hozz létre kártyát ` +
+        `(vagy írd a tétel mellé, miért nem kell). A kanban NEM a teljes teendőlista. `
+      : '') +
     // ORSICTX912: msg 23670 was delivered SEVEN SECONDS after the guard kill
     // started, into the dying session -- the queue marked it delivered, the
     // fresh session had no reason to look, and completed_at is unused (0/37
     // measured), so the loss is invisible from the queue. The re-read must
-    // ride in the resume prompt (the fresh session's only context), and the
-    // ack-to-sender is the OBSERVABLE trace: without it, verifying this very
-    // instruction would run into the same blindness it exists to fix.
+    // ride in the resume prompt (the fresh session's only context). The OBSERVABLE
+    // trace is the closed row, not an ack message: every ack woke its sender for a
+    // full-context turn (24h, one install: 50 turns, 3.1% of the fleet's usage).
     `RESTART-ABLAK: az előző session utolsó ~15 percében kézbesített inter-agent üzenet elveszhetett. ` +
     `Olvasd vissza a saját sorodat erre az ablakra (GET /api/messages?agent=${name}, created_at szerint szűrve), ` +
-    `és minden ott talált, még el nem intézett kérést kezelj újként. KÖTELEZŐ MEGFIGYELHETŐ NYOM: minden ` +
-    `visszaolvasott tételről küldj rövid nyugtát a feladónak ("[RESTART-ABLAK] <id> felvéve a friss sessionben"), ` +
-    `akkor is, ha nincs belőle teendő -- e nélkül a visszaolvasás a sorból láthatatlan. ` +
+    `és minden ott talált, még el nem intézett kérést kezelj újként. KÖTELEZŐ MEGFIGYELHETŐ NYOM: a lezárt sor. ` +
+    `Ha egy visszaolvasott tételből van teendő, a valódi válasz vagy eredmény a nyom: azzal zárd le a szokásos módon. ` +
+    `Ha nincs belőle teendő, zárd le értesítés nélkül (PUT /api/messages/<id> {"status":"done","notify":false}, ` +
+    `a CLAUDE.md-d üzenet-lezárási receptje szerint). A feladónak külön nyugtát NE küldj: minden nyugta felébreszti, ` +
+    `és nála egy teljes kontextusú kört visz el. ` +
     // RESPAWNZAJ822/PRODFAAG822: a fresh session acting on a resume goal is
     // exactly the actor that branch-switched and committed on the live prod
     // tree (2026-08-22 10:10, PR #1036 duplicate). The constraint must ride in
@@ -634,11 +750,16 @@ export function resumePrompt(
     // The main agent's channel is the OWNER's channel (Telegram), and session
     // meta must never go there (standing owner preference; a 3am status
     // notice measured on 2026-08-05, review msg 14197). Sub-agents' channel
-    // is the inter-agent queue, where the notice belongs. This prompt is the
-    // fresh session's ONLY rule set, so the split must live here.
+    // is the inter-agent queue. Owner request 2026-10-21: sub-agents with their
+    // own bot have the owner's Telegram as channel, so NO agent notifies a
+    // channel about the fresh context; only a faulty handoff is reported, to
+    // the main agent via the queue. This prompt is the fresh session's ONLY
+    // rule set, so the rule must live here.
     (name === MAIN_AGENT_ID
-      ? `Zárásul egyetlen transzkript-sorban rögzítsd, hogy friss kontextussal folytatod -- a csatornádra (a gazda Telegramjára) session-meta NEM mehet ki.`
-      : `Röviden jelezz a csatornádon, hogy friss kontextussal folytatod.`)
+      ? `Zárásul egyetlen transzkript-sorban rögzítsd, hogy friss kontextussal folytatod -- a csatornádra (a gazda csatornájára) session-meta NEM mehet ki. ` +
+        `Ha az átadás hibás volt (nincs HANDOFF, olvashatatlan, vagy elveszett egy kérés), azt is ebben a transzkript-sorban rögzítsd, a gazdának ne küldj üzenetet.`
+      : `A friss kontextusról a csatornádra NE küldj üzenetet. ` +
+        `Csak ha az átadás hibás volt (nincs HANDOFF, olvashatatlan, vagy elveszett egy kérés), azt jelezd inter-agent üzenetben a fő ügynöknek (${MAIN_AGENT_ID}), a gazdának ne.`)
   )
 }
 
@@ -669,6 +790,7 @@ export async function reportResumeGiveUp(name: string): Promise<void> {
 
 /** Raw observed context size (tokens) for the idle-flush tier's absolute threshold. */
 export function measureContextTokens(name: string): number | null {
+  if (!contextGuardSupportsEngine(readAgentEngineConfigSafe(name).engine)) return null
   const tokens = readContextTokensFromProjectDir(workingDirFor(name), configDirFor(name))
   return tokens !== null && tokens > 0 ? tokens : null
 }
@@ -680,31 +802,104 @@ export function measureContextTokens(name: string): number | null {
  * a wrong clock must not be able to trigger a flush.
  */
 export function measureIdleMs(name: string, nowMs: number): number | null {
+  if (!contextGuardSupportsEngine(readAgentEngineConfigSafe(name).engine)) return null
   const mtime = readTranscriptMtimeFromProjectDir(workingDirFor(name), configDirFor(name))
   if (mtime === null) return null
   return Math.max(0, nowMs - mtime)
 }
 
+/** The model id the guard sizes the window for. Same root as the token read: the model decides the context LIMIT, so a
+ *  model read from a stale root produces a wrong pct from a right token count -- and pct is what the handoff threshold
+ *  compares. */
+function guardModelFor(name: string): string {
+  if (name !== MAIN_AGENT_ID) return readAgentModel(name) ?? ''
+  // The main agent's model is read from its transcript, where the "[1m]" marker of the launch id is lost; a sub-agent's
+  // comes from its config and keeps it. withLaunchWindowMarker puts it back from the configured launch model.
+  // shortcut: a temporary /model switch to another "[1m]" id is not seen (it is sized as the bare id until the
+  // calibration learns the window), upgrade when the hold flow needs it: main-model.ts knows the id it sent.
+  let launched: string | null = null
+  try { launched = readConfiguredMainModel(PROJECT_ROOT) } catch { /* no launch id: the transcript's id as it is */ }
+  return withLaunchWindowMarker(readActiveModelFromProjectDir(PROJECT_ROOT, undefined, configDirFor(name)), launched) ?? ''
+}
+
+/** CTXUNKNOWNMODEL1122: true when the pct is measured against the 200k fallback of a model id the guard does not know
+ *  (no limitTokens pinned). The dashboard badge says so. */
+export function contextWindowAssumed(name: string, cfgLimit: number | null): boolean {
+  return !cfgLimit && customProviderWindow(name) === null && !isKnownContextModel(guardModelFor(name))
+}
+
+/**
+ * SPLASHCTX1206: the window a custom-provider agent's launch tells Claude Code (customProviderContextTokens, exported
+ * as CLAUDE_CODE_MAX_CONTEXT_TOKENS by agent-process.ts customProviderContextExport and the main agent's helper): the
+ * guard measures against the same number, so the tiers fire for the window the session really has. Null when the
+ * agent has no custom provider or no window set. A pinned limitTokens still wins.
+ */
+export function customProviderWindow(name: string): number | null {
+  return readAgentCustomProvider(name) !== null ? readAgentCustomProviderContextTokens(name) : null
+}
+
+/**
+ * CGCOMPACT1212: where Claude Code auto-compacts this agent's session, in tokens, or null when nothing says. The
+ * smallest of: CLAUDE_CODE_AUTO_COMPACT_WINDOW, an `autoCompactWindow` in the settings files the session reads (the
+ * project root's, the agent's working dir's, and its config root's), and the measured point, the session's own last
+ * automatic compaction (the largest of its last three, see readAutoCompactPointFromProjectDir). The smallest, because a
+ * too-small window makes a handoff early and loud, while a too-large one leaves the guard blind (the calibrateLimit
+ * rule). Per-model `modelSettings` windows are not read; the measured point covers them once the session has
+ * compacted once. The env is the DASHBOARD process's, not the session's launch environment: a value set only where an
+ * agent is launched is seen through its settings files or its measured point, not here.
+ */
+export function compactionPoint(name: string): number | null {
+  const found: number[] = []
+  const add = (v: number | null): void => { if (v !== null) found.push(v) }
+  // A configured value is a WINDOW, not the point: the CLI compacts below it (compactPointForWindow).
+  const addWindow = (w: number | null): void => add(w === null ? null : compactPointForWindow(w))
+  addWindow(parseAutoCompactWindow(process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW))
+  const configRoot = configDirFor(name) ?? join(homedir(), '.claude')
+  const files = new Set([
+    join(PROJECT_ROOT, '.claude', 'settings.json'), join(PROJECT_ROOT, '.claude', 'settings.local.json'),
+    join(workingDirFor(name), '.claude', 'settings.json'), join(workingDirFor(name), '.claude', 'settings.local.json'),
+    join(configRoot, 'settings.json'),
+  ])
+  for (const f of files) {
+    try { addWindow(parseAutoCompactWindow(JSON.parse(readFileSync(f, 'utf-8'))?.autoCompactWindow)) } catch { /* absent or unreadable */ }
+  }
+  add(readAutoCompactPointFromProjectDir(workingDirFor(name), configDirFor(name)))
+  return found.length > 0 ? Math.min(...found) : null
+}
+
+/** Agent -> model already warned about, so the unknown-model WARN is logged once per agent and model. */
+const unknownModelWarned = new Map<string, string>()
+
 export function measurePct(name: string, cfgLimit: number | null, opts: { learn?: boolean } = {}): number | null {
+  if (!contextGuardSupportsEngine(readAgentEngineConfigSafe(name).engine)) return null
   const workingDir = workingDirFor(name)
   const configDir = configDirFor(name)
   const tokens = readContextTokensFromProjectDir(workingDir, configDir)
   if (tokens === null || tokens <= 0) return null
   let limit: number
+  const declared = cfgLimit ? null : customProviderWindow(name)
   if (cfgLimit) {
     limit = cfgLimit
+  } else if (declared !== null) {
+    // The window the launch declared: a stated number, so no calibration and no unknown-model warning.
+    limit = declared
   } else {
-    const model = (name === MAIN_AGENT_ID
-      // Same root as the token read above: the model decides the context LIMIT,
-      // so a model read from a stale root produces a wrong pct from a right
-      // token count -- and pct is what the handoff threshold compares.
-      ? readActiveModelFromProjectDir(PROJECT_ROOT, undefined, configDirFor(name))
-      : readAgentModel(name)) ?? ''
+    const model = guardModelFor(name)
+    if (!isKnownContextModel(model) && unknownModelWarned.get(name) !== model) {
+      unknownModelWarned.set(name, model)
+      logger.warn({ name, model, assumedLimit: contextLimitForModel(model) },
+        'context-guard: unknown model, the context window is ASSUMED (200k fallback); a smaller real window makes the ' +
+        'handoff tiers late. Pin it with limitTokens in the agent\'s context-guard config; the guard does not read ' +
+        'CLAUDE_CODE_MAX_CONTEXT_TOKENS')
+    }
     // Calibrate against the persisted per-(agent, model) maximum, not just
     // the live reading: a fresh post-restart session must not un-learn a
     // window the previous session already proved (see HighwaterMap above).
     limit = calibrateLimit(observedHighwater(name, model, tokens, opts.learn !== false), contextLimitForModel(model))
   }
+  // CGCOMPACT1212: a declared or inferred window is capped where the CLI compacts; a pinned limitTokens is not. With
+  // nothing set or measured, an Anthropic 1M model takes the documented default point (an inferred window only).
+  if (!cfgLimit) limit = capAtCompaction(limit, compactionPoint(name) ?? (declared === null ? defaultCompactPoint(guardModelFor(name)) : null))
   return tokens / limit
 }
 
@@ -771,6 +966,7 @@ function settleResumeLoop(name: string, token: number, why: string): void {
  * Idempotent per obligation. Fire-and-forget; every outcome is logged.
  */
 function startResumeDelivery(name: string): void {
+  if (!contextGuardSupportsEngine(readAgentEngineConfigSafe(name).engine)) return
   const entry = pendingResumes[name]
   if (!entry || resumeLoops.get(name) === entry.restartedAtMs) return
   const token = entry.restartedAtMs
@@ -797,7 +993,12 @@ function startResumeDelivery(name: string): void {
         resumeSending.add(name)
         try {
           // GUARDHITELES903 anchor, and 'abort': a busy pane gets nothing.
-          const outcome = await sendSystemDirective(name, target, text, null, { onBusyTimeout: 'abort' })
+          // Card 2e1a5659: the drain delivers the pending rows held through
+          // the restart in THIS injection -- after it the fresh session is
+          // busy for its whole first turn (measured 2026-11-08: rows waited
+          // 67 min and outlived two restart cycles), so a resume without the
+          // drain re-opens exactly that wait.
+          const outcome = await sendResumeWithDrain(name, target, text, null, { onBusyTimeout: 'abort' })
           // Settle BEFORE the claim is released: the loop's .then runs a few
           // microtasks later, and a sweep in that gap would see no claim and a
           // still-owed obligation in await-ready, and send a second resume.
@@ -807,7 +1008,7 @@ function startResumeDelivery(name: string): void {
           resumeSending.delete(name)
         }
       },
-      stillOwed: () => pendingResumes[name]?.restartedAtMs === token && guardStates.get(name)?.phase === 'await-ready',
+      stillOwed: () => contextGuardSupportsEngine(readAgentEngineConfigSafe(name).engine) && pendingResumes[name]?.restartedAtMs === token && guardStates.get(name)?.phase === 'await-ready',
     },
   ).then((res) => {
     // 'sent' was settled inside send, before the claim was released.
@@ -840,7 +1041,7 @@ async function performRestart(name: string): Promise<void> {
     // (and warns + falls back to a pane respawn if the plist is absent), uses
     // respawn-pane-FRESH on Linux -- fresh is exactly what the guard wants --
     // and writes the shared respawn stamp so the other respawners defer to us.
-    const res = hardRestartMarveenChannels()
+    const res = await hardRestartMarveenChannels()
     if (!res.ok) throw new Error(res.error ?? 'main channels hard restart failed')
   } else {
     // DANICTXHUROK906: claim the reconcile grace window BEFORE the stop, so
@@ -893,7 +1094,18 @@ export function restartLossLine(
   return '.' + restartNoticeQueueText(queue)
 }
 
+/**
+ * How recent a transcript turn line has to be for an idle-looking pane to
+ * still count as mid-turn when a restart is about to fire. Same figure and
+ * same reason as SWITCH_TURN_QUIET_MS in session-control.ts: it only has to
+ * cover the moment the pane reads idle between two tool calls of a running
+ * turn. Kept here, not imported: session-control sits on the restart-gate
+ * runner, which imports this module.
+ */
+export const RESTART_TURN_QUIET_MS = 20_000
+
 async function checkAgent(name: string, nowMs: number): Promise<void> {
+  if (!contextGuardSupportsEngine(readAgentEngineConfigSafe(name).engine)) return
   const cfg = readContextGuardConfig(name)
   const state = guardStates.get(name) ?? INITIAL_GUARD_STATE
 
@@ -907,8 +1119,13 @@ async function checkAgent(name: string, nowMs: number): Promise<void> {
   // missing from exactly this one: an operator who turned the saturation net
   // off and the daily tier on would have been skipped here, before
   // decideGuard ever saw the agent, with no log line to say so.
-  if (!cfg.enabled && !cfg.saturationRestart && !cfg.idleFlushEnabled && !cfg.dailyHandoffEnabled) {
+  if (!cfg.enabled && !cfg.saturationRestart && !cfg.idleFlushEnabled && !cfg.dailyHandoffEnabled && !cfg.periodicHandoffEnabled && !cfg.taskCloseHandoffEnabled) {
     guardStates.delete(name)
+    // Forget the scheduled tiers' records too, the same "disarmed forgets"
+    // rule their sweeps apply: this early return means the sweep never runs.
+    lastPeriodicHandoff.delete(name)
+    periodicSkipped.delete(name)
+    taskCloseArmed.delete(name)
     dropPendingResume(name, 'guard disabled')
     return
   }
@@ -951,7 +1168,7 @@ async function checkAgent(name: string, nowMs: number): Promise<void> {
   // TRANSCRIPT_TAIL_BYTES per agent per sweep) would buy nothing. The handoff
   // phases still read it: a sequence can outlive a config change that disarmed
   // its tier, and await-ready parks the resume for any agent.
-  const onlyNetArmed = !cfg.enabled && !cfg.idleFlushEnabled && !cfg.dailyHandoffEnabled
+  const onlyNetArmed = !cfg.enabled && !cfg.idleFlushEnabled && !cfg.dailyHandoffEnabled && !cfg.periodicHandoffEnabled && !cfg.taskCloseHandoffEnabled
   const usageCanMatter = !onlyNetArmed || state.phase === 'await-handoff' || state.phase === 'await-ready'
   let usage: ReturnType<typeof usageLimitVerdict> | null = null
   if (running && state.phase !== 'cooldown' && usageCanMatter) {
@@ -1024,9 +1241,7 @@ async function checkAgent(name: string, nowMs: number): Promise<void> {
           limitTokens: cfg.limitTokens,
           // The actionable field: this is what says WHAT to fix. Same branch as
           // measurePct's, and it only runs on this rare state change.
-          model: (name === MAIN_AGENT_ID
-            ? readActiveModelFromProjectDir(PROJECT_ROOT, undefined, configDirFor(name))
-            : readAgentModel(name)) ?? null,
+          model: guardModelFor(name) || null,
         },
         // Fleet-side checks should match on the fields above (name, model, pct,
         // thresholdPct), never on this wording: the message is prose and may be
@@ -1044,6 +1259,30 @@ async function checkAgent(name: string, nowMs: number): Promise<void> {
       logger.info({ name, session }, 'context-guard: banner and measurement agree again -- the saturation net is live for this agent')
     }
   }
+
+  // The periodic tier's token floor needs the context size. Reuse the
+  // idle-flush probe's reading when that tier is armed (one transcript read,
+  // not two); otherwise read it only when the periodic tier can use it. An
+  // unmeasurable size makes the agent ineligible for this sweep (record kept,
+  // nothing fires): the floor cannot be judged, and guessing either way is
+  // worse than waiting one sweep.
+  const idleFlushTokens = running && needPct && cfg.idleFlushEnabled ? measureContextTokens(name) : null
+  const periodicTokens = cfg.periodicHandoffEnabled && running && state.phase === 'idle'
+    ? (cfg.idleFlushEnabled ? idleFlushTokens : measureContextTokens(name))
+    : null
+  const periodicDue = applyPeriodicHandoffSkipSweep(
+    lastPeriodicHandoff, periodicSkipped, name, cfg,
+    running && state.phase === 'idle' && periodicTokens !== null,
+    periodicTokens ?? 0, nowMs,
+    () => dailyQuestionOpen(name),
+    () => logger.info({ name }, 'context-guard: periodic handoff slot held -- open inbound question (fires once the question clears)'),
+  )
+  // Task-close: the board is read only while the tier is armed. Eligible only
+  // in the idle phase, like the scheduled tiers; the edge keeps its arming
+  // through every other phase.
+  const taskCloseDue = cfg.taskCloseHandoffEnabled && running && state.phase === 'idle'
+    ? applyTaskCloseSkipSweep(taskCloseArmed, name, cfg, taskCloseQueueOpen(name), true, () => taskCloseInboundOpen(name))
+    : applyTaskCloseSkipSweep(taskCloseArmed, name, cfg, false, false, () => true)
 
   const inputs: GuardInputs = {
     nowMs,
@@ -1068,7 +1307,7 @@ async function checkAgent(name: string, nowMs: number): Promise<void> {
     // Note the condition is cfg.idleFlushEnabled, NOT cfg.enabled: the two
     // tiers are independently switchable, so an agent running the idle tier
     // alone must still get its measurements.
-    contextTokens: running && needPct && cfg.idleFlushEnabled ? measureContextTokens(name) : null,
+    contextTokens: idleFlushTokens,
     // idleMs is NOT gated on the idle-flush tier: the handoff-staleness check
     // (handoffStaleMinutes) needs the transcript mtime on every decision path
     // that can restart, and the probe is a single stat().
@@ -1077,6 +1316,8 @@ async function checkAgent(name: string, nowMs: number): Promise<void> {
     // open-question skip: dailyHandoffSkipSweep decides all three,
     // applyDailyHandoffSkipSweep applies the record and the skip flag.
     dailyHandoffDue: applyDailyHandoffSkipSweep(lastDailyHandoff, dailySkipped, name, cfg, running && state.phase === 'idle', localMidnightMs(nowMs), nowMs, () => dailyQuestionOpen(name), () => logger.info({ name }, 'context-guard: daily handoff skipped today -- open inbound question (the next slot fires regardless)')),
+    periodicHandoffDue: periodicDue,
+    taskCloseHandoffDue: taskCloseDue,
     usageLimited: usage?.limited === true,
     // Same edge as restorableResumeStates, so the in-memory park and the
     // persisted obligation end together. No clamp here: restartedAtMs was
@@ -1088,7 +1329,35 @@ async function checkAgent(name: string, nowMs: number): Promise<void> {
       : null,
   }
 
-  const decision = decideGuard(state, inputs, cfg)
+  let decision = decideGuard(state, inputs, cfg)
+
+  // An idle-looking pane is not a finished turn. Between two tool calls of a
+  // running turn the pane can read idle (the gap the restart gate's transcript
+  // quiet window and the /model switch already guard), and a restart decided
+  // on that reading cuts the turn. Measured on a live install: a hard-threshold
+  // restart was decided 80 ms after the session wrote two parallel tool calls;
+  // their results landed 40 ms after the decision and died with the session.
+  // So a restart that a not-busy reading allowed asks the transcript first: a
+  // turn line younger than RESTART_TURN_QUIET_MS means the turn is still
+  // running, and the decision is taken again with the pane read as busy -- the
+  // same deferral a busy pane gets. The saturation net ignores the busy
+  // signal, so its restart is decided the same either way. An unreadable
+  // transcript (null) keeps the decision: a wedged pane must still get the
+  // restart that is its only way out. One tail read per restart decision.
+  if (decision.action === 'restart' && !inputs.paneBusy) {
+    const turnAt = readLastTurnActivityMs(workingDirFor(name), configDirFor(name))
+    if (turnAt !== null && nowMs - turnAt < RESTART_TURN_QUIET_MS) {
+      const held = decideGuard(state, { ...inputs, paneBusy: true, paneIdle: false }, cfg)
+      if (held.action !== 'restart') {
+        logger.warn(
+          { name, phase: state.phase, wouldHave: decision.reason, turnAgoMs: Math.max(0, nowMs - turnAt), instead: held.action, insteadReason: held.reason },
+          'context-guard: pane read idle but the transcript shows a running turn -- restart held, decided again as busy',
+        )
+        decision = held
+      }
+    }
+  }
+
   // The heavy-job hold episode continues only through restart decisions;
   // the sweep closes it for every agent not noted here (heavy-job-hold.ts).
   if (continuesHoldEpisode(decision)) episodeContinuesThisSweep.add(name)
@@ -1149,6 +1418,26 @@ async function checkAgent(name: string, nowMs: number): Promise<void> {
       return
     }
     heavyToAlert = gate
+  }
+
+  // The periodic and task-close tiers' serve-commit. Placed AFTER the two
+  // deferrals above (main respawn grace, heavy-job hold), unlike the daily
+  // stamp: a deferred restart keeps the previous state and re-decides next
+  // sweep, and committing here first would disarm the task-close edge for a
+  // cycle that never ran -- lost for good if the board then stays empty.
+  // Any decision that starts a handoff cycle or restarts the session (whichever
+  // tier won) serves both: the session is about to be refreshed anyway, so an
+  // armed task-close edge or a due periodic slot left standing would only buy
+  // a second, back-to-back cycle on the fresh session. The periodic record is
+  // DELETED, not stamped: the next eligible sweep (the fresh session, back in
+  // idle) re-seeds it with the fresh session's own context size as the
+  // token-floor baseline -- stamping the pre-restart size would make the
+  // floor compare a small fresh context against a large old one and skip
+  // every slot until the new session outgrew the old.
+  if (decision.action === 'request-handoff' || decision.action === 'restart') {
+    lastPeriodicHandoff.delete(name)
+    periodicSkipped.delete(name)
+    taskCloseArmed.set(name, false)
   }
 
   guardStates.set(name, decision.nextState)
@@ -1216,7 +1505,12 @@ async function checkAgent(name: string, nowMs: number): Promise<void> {
                 // agent, so the percentage prompt would announce "~0% --
                 // critical" at 04:00 to a session that is perfectly healthy.
                 ? dailyHandoffPrompt(cfg.dailyHandoffTime ?? '', handoffPathFor(name))
-                : handoffPrompt(pctRound ?? 0, handoffPathFor(name)),
+                : promptReason.startsWith(PERIODIC_HANDOFF_REASON_PREFIX)
+                  // pct is null for a periodic-only agent too: same trap.
+                  ? periodicHandoffPrompt(cfg.periodicHandoffMinutes, handoffPathFor(name))
+                  : promptReason.startsWith(TASK_CLOSE_REASON_PREFIX)
+                    ? taskCloseHandoffPrompt(handoffPathFor(name))
+                    : handoffPrompt(pctRound ?? 0, handoffPathFor(name)),
         )
         break
       case 'restart': {
@@ -1425,7 +1719,10 @@ async function checkAgent(name: string, nowMs: number): Promise<void> {
         resumeSending.add(name)
         let outcome: Awaited<ReturnType<typeof sendSystemDirective>>
         try {
-          outcome = await sendSystemDirective(
+          // Card 2e1a5659: through the drain, so the rows the delivery hold
+          // kept through the restart ride in this same injection instead of
+          // waiting out the fresh session's first (long) turn.
+          outcome = await sendResumeWithDrain(
             name,
             session,
             resumePrompt(name, handoffPathFor(name), hadHandoff, state.handoffStaleMinutes, pendingResumes[name]?.heavyJobs ?? null),
@@ -1460,12 +1757,13 @@ export function getContextGuardStatus(): Array<{
   agent: string
   phase: string
   pct: number | null
+  assumedWindow?: boolean
   enabled: boolean
   saturationRestart: boolean
   cooldownUntilMs?: number
 }> {
   const names = [MAIN_AGENT_ID, ...listAgentNames()]
-  return names.map((name) => {
+  return names.filter(name => contextGuardSupportsEngine(readAgentEngineConfigSafe(name).engine)).map((name) => {
     const state = guardStates.get(name)
     const cfg = readContextGuardConfig(name)
     const remote = name !== MAIN_AGENT_ID && !!readAgentRemoteHost(name)
@@ -1473,6 +1771,7 @@ export function getContextGuardStatus(): Array<{
       agent: name,
       phase: state?.phase ?? 'idle',
       pct: cfg.enabled && !remote ? measurePct(name, cfg.limitTokens, { learn: false }) : null,
+      ...(cfg.enabled && !remote && contextWindowAssumed(name, cfg.limitTokens) ? { assumedWindow: true } : {}),
       enabled: cfg.enabled,
       saturationRestart: cfg.saturationRestart,
       ...cooldownStatusExtra(state),
@@ -1527,6 +1826,7 @@ export function guardSweepAgentNames(): string[] {
  * aside so both mechanisms never simultaneously touch the pane.
  */
 export function getHardGuardPhase(name: string): string {
+  if (!contextGuardSupportsEngine(readAgentEngineConfigSafe(name).engine)) return 'idle'
   return guardStates.get(name)?.phase ?? 'idle'
 }
 
@@ -1560,6 +1860,7 @@ function lapsed(name: string, phase: string, untilMs: number, nowMs: number): nu
  *   lapses, with one warn, and the agent's rows flow again (fail-open).
  */
 export function contextGuardDeliveryHold(name: string, nowMs: number): DeliveryHold | null {
+  if (!contextGuardSupportsEngine(readAgentEngineConfigSafe(name).engine)) return null
   if (resumeSending.has(name)) {
     const owed = pendingResumes[name]
     // No owed resume while one is being sent should not happen; if it does, hold nothing.
@@ -1583,7 +1884,9 @@ export function startContextGuardRunner(): NodeJS.Timeout {
   try {
     // The re-armed obligations are delivered NOW, not at the first sweep 4.5
     // minutes later.
-    for (const name of restorePendingResumes(Date.now())) startResumeDelivery(name)
+    for (const name of restorePendingResumes(Date.now())) {
+      if (contextGuardSupportsEngine(readAgentEngineConfigSafe(name).engine)) startResumeDelivery(name)
+    }
   }
   catch (err) { logger.warn({ err }, 'context-guard: pending-resume restore failed') }
   let tickRunning = false
@@ -1614,3 +1917,5 @@ export function startContextGuardRunner(): NodeJS.Timeout {
   setTimeout(whileNotFrozen('context-guard', sweep), INITIAL_DELAY_MS)
   return setInterval(whileNotFrozen('context-guard', sweep), INTERVAL_MS)
 }
+
+export { checkAgent as checkContextGuardAgent }

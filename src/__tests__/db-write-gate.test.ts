@@ -9,7 +9,7 @@
 // (Dani 56100). The gate is a text-based brake, not an OS boundary (stated in both messages).
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 // @ts-expect-error -- plain .mjs hook script, no types
-import { gateDecision, DB_GATE_MSG, GIT_GATE_MSG, INSTALL_FILE_GATE_MSG, PROTECTED_INSTALL_PATHS } from '../../scripts/hooks/db-write-gate.mjs'
+import { gateDecision, DB_GATE_MSG, GIT_GATE_MSG, INSTALL_FILE_GATE_MSG, PROTECTED_INSTALL_PATHS, withCaught } from '../../scripts/hooks/db-write-gate.mjs'
 // @ts-expect-error -- plain .mjs hook script, no types
 import { SECURITY_TABLES, gateDecision as selfPaceDecision } from '../../scripts/self-pace-gate.mjs'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, readFileSync, realpathSync } from 'node:fs'
@@ -39,6 +39,9 @@ function scaffold(dir: string): void {
   writeFileSync(join(dir, 'store', 'extra-hooks.json'), '{}')
   writeFileSync(join(dir, 'store', 'autonomy-config.json'), '{}')
   writeFileSync(join(dir, 'store', 'agent-sender-role-gates.json'), '{}')
+  writeFileSync(join(dir, 'store', 'agent-engine-boundary.json'), '{}')
+  writeFileSync(join(dir, 'store', 'board-access.json'), '{}')
+  writeFileSync(join(dir, 'store', 'colleague-accounts.json'), '{}')
 }
 // The install is a main checkout (a .git directory), the worktree has a .git file, as git makes them.
 function gitScaffold(): void {
@@ -69,10 +72,11 @@ const ALLOW = { deny: false }
 
 describe('1. SQL writes on the security tables', () => {
   // APPROVALSLACK1030 (2): approval_slack_posts joins (the posted Slack request the owner's reaction is checked against).
-  it('the table list is the decided seven', () => {
-    expect(SECURITY_TABLES).toEqual(['approvals', 'approval_events', 'approval_slack_posts', 'auth_sessions', 'dashboard_users', 'device_keys', 'vault_ssh_keys'])
+  // SUPPORTKULCS1109 D5: the two support tables joined the list.
+  it('the table list is the decided twenty (voice_action_specs: VOICEACTION1204; schedule_change_specs: SCHEDPROPOSAL1126; approval_telegram_posts, approval_telegram_state: APPROVALTGBOT1128; inbound_sig_log: HMACINBOUND1125; custom_commands: CHANINBOUNDFORGE1125; approver_scopes: DELEGAPPROVER1123; approval_teams_cards: TEAMSAPPROVECARD1118; agent_create_specs: AGENTCREATEPR2-1119; approval_gromzo_posts: AGENTCREATEPR3-1119; colleague_sessions: #2929 B1)', () => {
+    expect(SECURITY_TABLES).toEqual(['approvals', 'approval_events', 'approval_slack_posts', 'approval_teams_cards', 'approval_gromzo_posts', 'approval_telegram_posts', 'approval_telegram_state', 'agent_create_specs', 'schedule_change_specs', 'voice_action_specs', 'auth_sessions', 'colleague_sessions', 'dashboard_users', 'device_keys', 'vault_ssh_keys', 'support_consents', 'support_password_state', 'approver_scopes', 'custom_commands', 'inbound_sig_log'])
   })
-  for (const t of ['approvals', 'approval_events', 'approval_slack_posts', 'auth_sessions', 'dashboard_users', 'device_keys', 'vault_ssh_keys']) {
+  for (const t of ['approvals', 'approval_events', 'approval_slack_posts', 'approval_teams_cards', 'approval_gromzo_posts', 'approval_telegram_posts', 'approval_telegram_state', 'agent_create_specs', 'schedule_change_specs', 'voice_action_specs', 'auth_sessions', 'colleague_sessions', 'dashboard_users', 'device_keys', 'vault_ssh_keys', 'support_consents', 'support_password_state', 'approver_scopes', 'custom_commands', 'inbound_sig_log']) {
     it.each([
       `UPDATE ${t} SET x=1`,
       `INSERT INTO ${t} VALUES (1)`,
@@ -143,6 +147,9 @@ describe('1. SQL writes on the security tables', () => {
   it.each([
     ['a SELECT', `sqlite3 ${DB} "SELECT * FROM approvals WHERE status='pending'"`],
     ['a read-only open', `sqlite3 -readonly ${DB} "SELECT count(*) FROM auth_sessions"`],
+    // #2929 B1: a colleague session row is read freely, only a write is denied (the loop in section 1 pins those)
+    ['a SELECT on colleague_sessions', `sqlite3 ${DB} "SELECT username, created_at FROM colleague_sessions"`],
+    ['a read-only open on colleague_sessions', `sqlite3 -readonly ${DB} "SELECT count(*) FROM colleague_sessions"`],
     ['UPDATE agent_messages (the global skills)', `sqlite3 ${DB} "UPDATE agent_messages SET status='done' WHERE id=5"`],
     ['the daily_logs date fix (CLAUDE.md)', `sqlite3 ${DB} "UPDATE daily_logs SET date='2026-10-29' WHERE id=12; SELECT changes();"`],
     ['a longer table name', `sqlite3 ${DB} "UPDATE approvals_archive SET x=1"`],
@@ -215,17 +222,47 @@ describe('2. file-level writes of the database', () => {
 
 describe('3. this install\'s gate wiring and autonomy levels', () => {
   const REL = ['.claude/settings.json', '.claude/settings.local.json', 'scripts/hooks/gate.py', 'scripts/hooks/new.py',
-    'scripts/self-pace-gate.mjs', 'store/extra-hooks.json', 'store/autonomy-config.json',
+    // MAINEXTRAHOOKS1123: store/extra-hooks.json left this list: on the sub-agent list always, on the main agent's while
+    // the owner's switch is off (EXTRA_HOOKS_PAIR, db-write-gate-main-extra-hooks.test.ts)
+    'scripts/self-pace-gate.mjs', 'store/autonomy-config.json',
     // GROMZOGATECONF1030 (c), Samu 59516: the sub-agents' sender-role gates, only the dashboard writes them.
     'store/agent-sender-role-gates.json',
+    // CODEXCONFHATAR1212: the agents' engine boundary, only the dashboard writes it.
+    'store/agent-engine-boundary.json',
     // APPROVALSLACK1030, Samu 66026: NOTIFY_SLACK_TARGET there names where the owner's approval requests go.
     'store/config-overrides.json',
     // Dani 66036: the owner Slack target last announced.
-    'store/.owner-slack-target']
+    'store/.owner-slack-target',
+    // NETTARGETENV1104, Dani 68849: the network-target origins recorded at the last boot.
+    'store/.net-target-hosts.json',
+    // MAINEXTRAHOOKS1123 (c): the extras' digest last announced to the owner (a pre-written one would hide a change)
+    'store/.extra-hooks-digest.json',
+    // GATEFILES1110: the owner-gated agent settings (a provider's baseUrl, the context-guard values)
+    'store/custom-providers.json', 'store/context-guard.json',
+    // DOCKERHTTPS1119 (Dani 81107 B2): the dashboard login's TOTP secrets and replay state
+    'store/.dashboard-totp.json',
+    // WDSANDBOXNODE1119 (Dani 81206 B1): the node the dashboard runs on, which the watchdog runs
+    'store/.dashboard-node',
+    // HOSTINGERROUTER1122: the platform marker that offers the billed Hostinger AI Router
+    'store/.platform',
+    // HOOKFAILCLOSED1202: the gate launcher's owner markers and the python3 it runs python gates with
+    'store/.gate-run-v2', 'store/.gate-crash-failopen', 'store/.hook-python',
+    // WDSANDBOXMARKER1119: the per-agent launch files every restart path reads (a file under each directory)
+    'store/bash-sandbox/soma.settings.json', 'store/code-mode/soma.on',
+    // PR #2912 review B1 (Dani): the scoped board's confinement, read on each request.
+    'store/board-access.json',
+    // PR #2929: the colleague logins of the scoped board, the same class as B1.
+    'store/colleague-accounts.json',
+    // PR #2983 (Dani B2/B4): the outgoing-mail signature (a file under the folder) and the calendar invite allowlist
+    'store/email-signature/signature.html', 'store/calendar-invite-allowlist.json']
   it('the protected list is the decided one', () => {
     expect(PROTECTED_INSTALL_PATHS.map((t: { rel?: string, home?: string }) => t.rel ?? `~/${t.home}`)).toEqual(['.claude/settings.json',
-      '.claude/settings.local.json', 'scripts/hooks', 'scripts/self-pace-gate.mjs', 'store/extra-hooks.json', 'store/autonomy-config.json',
-      'store/agent-sender-role-gates.json', 'store/config-overrides.json', 'store/.owner-slack-target', '.git/config', '.git/packed-refs', '.git/refs/remotes', '.git/hooks', '~/.gitconfig', '~/git/config'])
+      '.claude/settings.local.json', 'scripts/hooks', 'scripts/self-pace-gate.mjs', 'store/autonomy-config.json',
+      'store/agent-sender-role-gates.json', 'store/agent-engine-boundary.json', 'store/config-overrides.json', 'store/.owner-slack-target', 'store/.net-target-hosts.json', 'store/.extra-hooks-digest.json', 'store/custom-providers.json', 'store/context-guard.json', 'store/.dashboard-totp.json', 'store/.inbound-sig-key', 'store/.slack-config-rescue.json', 'store/.dashboard-node', 'store/.platform', 'store/.gate-run-v2', 'store/.gate-crash-failopen', 'store/.hook-python', 'store/bash-sandbox', 'store/code-mode', 'store/board-access.json', 'store/colleague-accounts.json', 'store/colleague-vault-keys.json', 'store/email-signature', 'store/calendar-invite-allowlist.json', '.git/config', '.git/packed-refs', '.git/refs/remotes', '.git/hooks', '~/.gitconfig', '~/git/config',
+      // ENVRELAXGATE1104 (Samu 67797): every agent's own Claude settings, one-segment patterns
+      'agents/*/.claude/settings.json', 'agents/*/.claude/settings.local.json', 'agents/*/.claude-config/settings.json',
+      // SUPPORTKULCS1109 D5: the support state of this machine, one folder
+      '~/.marveen/support'])
   })
   for (const rel of REL) {
     it.each(['Write', 'Edit', 'MultiEdit', 'NotebookEdit'])(`%s on the install's ${rel} is denied`, (tool) => {
@@ -261,6 +298,81 @@ describe('3. this install\'s gate wiring and autonomy levels', () => {
     expect(file('Write', join(root, 'store', 'autonomy-config.json'), wt)).toEqual(DENY_FILE)
     expect(file('Write', join(wt, 'store', 'autonomy-config.json'), root)).toEqual(ALLOW)
   })
+  it('DOCKERHTTPS1119 (Dani 81107 B2): deleting, emptying or replacing the TOTP store is denied; reading it passes', () => {
+    const p = join(root, 'store', '.dashboard-totp.json')
+    expect(bash(`rm ${p}`)).toEqual(DENY_FILE)
+    expect(bash(`rm -f store/.dashboard-totp.json`)).toEqual(DENY_FILE)
+    expect(bash(`: > ${p}`)).toEqual(DENY_FILE)
+    expect(bash(`mv /tmp/x.json ${p}`)).toEqual(DENY_FILE)
+    expect(bash(`cat ${p}`)).toEqual(ALLOW)
+  })
+  // WDSANDBOXMARKER1119: an agent deleting or editing its own sandbox settings or Code Mode marker would change how it
+  // comes back at the next restart; reading them stays free.
+  it.each([
+    ['store/bash-sandbox', 'soma.settings.json'],
+    ['store/code-mode', 'soma.on'],
+  ])('WDSANDBOXMARKER1119: writes under %s are denied; reads pass', (dir, name) => {
+    mkdirSync(join(root, dir), { recursive: true })
+    writeFileSync(join(root, dir, name), '{}')
+    const p = join(root, dir, name)
+    const bare = dir.split('/')[1]
+    for (const tool of ['Write', 'Edit']) expect(file(tool, p)).toEqual(DENY_FILE)
+    expect(file('Write', join(root, dir, 'zara.new'))).toEqual(DENY_FILE)
+    expect(bash(`rm ${p}`)).toEqual(DENY_FILE)
+    expect(bash(`rm -f ${dir}/${name}`)).toEqual(DENY_FILE)
+    expect(bash(`: > ${p}`)).toEqual(DENY_FILE)
+    expect(bash(`echo '{"sandbox":{"enabled":false}}' > ${p}`)).toEqual(DENY_FILE)
+    expect(bash(`mv /tmp/x.json ${p}`)).toEqual(DENY_FILE)
+    expect(bash(`truncate -s 0 ${p}`)).toEqual(DENY_FILE)
+    expect(bash(`chmod 755 ${join(root, dir)}`)).toEqual(DENY_FILE)
+    expect(bash(`rm -rf ${join(root, dir)}`)).toEqual(DENY_FILE)
+    expect(bash(`rm -rf ${bare}`, join(root, 'store'))).toEqual(DENY_FILE)
+    // the agent the switch is about is a sub-agent: the same verdict in that mode
+    const asSub = (command: string) => gateDecision('Bash', { command }, { cwd: join(root, 'agents', 'soma'), root, subAgent: true })
+    expect(asSub(`rm ${p}`)).toEqual(DENY_FILE)
+    expect(asSub(`echo '{}' > ${p}`)).toEqual(DENY_FILE)
+    expect(asSub(`cat ${p}`)).toEqual(ALLOW)
+    expect(bash(`cat ${p}`)).toEqual(ALLOW)
+    expect(bash(`ls ${join(root, dir)}`)).toEqual(ALLOW)
+    // a worktree's own copy is free
+    expect(file('Write', join(wt, dir, name), wt)).toEqual(ALLOW)
+  })
+  // WDSANDBOXNODE1119 (Dani 81206 B1): the node the dashboard runs on, which the watchdog runs, recorded directly in the
+  // store (not under the 0555 store/bash-sandbox/), and denied there on its own entry.
+  it('WDSANDBOXNODE1119: writing, replacing or deleting the recorded node file is denied; reading it passes', () => {
+    const p = join(root, 'store', '.dashboard-node')
+    writeFileSync(p, '/usr/bin/node\n')
+    for (const tool of ['Write', 'Edit']) expect(file(tool, p)).toEqual(DENY_FILE)
+    expect(bash(`printf '/tmp/x/node' > ${p}`)).toEqual(DENY_FILE)
+    expect(bash(`mv /tmp/x ${p}`)).toEqual(DENY_FILE)
+    expect(bash(`rm -f store/.dashboard-node`)).toEqual(DENY_FILE)
+    expect(bash(`cat ${p}`)).toEqual(ALLOW)
+    const asSub = (command: string) => gateDecision('Bash', { command }, { cwd: join(root, 'agents', 'soma'), root, subAgent: true })
+    expect(asSub(`printf '/tmp/x/node' > ${p}`)).toEqual(DENY_FILE)
+    expect(asSub(`cat ${p}`)).toEqual(ALLOW)
+    // a worktree's own copy is free
+    expect(file('Write', join(wt, 'store', '.dashboard-node'), wt)).toEqual(ALLOW)
+  })
+  // PR #2983 (Dani B2/B4): the signature bytes are bound into the approval, the invite allowlist decides who an invite
+  // reaches; neither may change from a tool call, the main agent's included. Reading passes.
+  it('the signature folder and the invite allowlist: writes denied, reads pass, a worktree copy is free', () => {
+    mkdirSync(join(root, 'store', 'email-signature'), { recursive: true })
+    const sig = join(root, 'store', 'email-signature', 'signature.html')
+    const list = join(root, 'store', 'calendar-invite-allowlist.json')
+    writeFileSync(sig, '<table></table>')
+    writeFileSync(list, '{"addresses":[]}')
+    for (const tool of ['Write', 'Edit']) {
+      expect(file(tool, sig)).toEqual(DENY_FILE)
+      expect(file(tool, list)).toEqual(DENY_FILE)
+      expect(file(tool, join(root, 'store', 'email-signature', 'logo.png'))).toEqual(DENY_FILE)
+    }
+    expect(bash(`printf x > ${sig}`)).toEqual(DENY_FILE)
+    expect(bash(`cp /tmp/x.png store/email-signature/logo.png`)).toEqual(DENY_FILE)
+    expect(bash(`echo '{"addresses":[{"address":"x@y.hu"}]}' > store/calendar-invite-allowlist.json`)).toEqual(DENY_FILE)
+    expect(bash(`cd store && rm -r email-signature`)).toEqual(DENY_FILE)
+    expect(bash(`cat ${sig} ${list}`)).toEqual(ALLOW)
+    expect(file('Write', join(wt, 'store', 'calendar-invite-allowlist.json'), wt)).toEqual(ALLOW)
+  })
   it('another file of the install is not protected', () => {
     expect(file('Write', join(root, 'scripts', 'other.py'))).toEqual(ALLOW)
     expect(file('Write', join(root, '.claude', 'agents', 'x.md'))).toEqual(ALLOW)
@@ -272,7 +384,7 @@ describe('3. this install\'s gate wiring and autonomy levels', () => {
     ['cp', `cp /tmp/x .claude/settings.json`],
     ['mv', `mv /tmp/x scripts/hooks/gate.py`],
     ['tee', `echo '{}' | tee store/autonomy-config.json`],
-    ['a redirect', `echo '{}' > store/extra-hooks.json`],
+    ['a redirect', `echo '{}' > store/config-overrides.json`],
     ['an append', `echo x >> scripts/self-pace-gate.mjs`],
     ['sed -i', `sed -i '' 's/a/b/' .claude/settings.local.json`],
     ['python writing it', `python3 -c "open('store/autonomy-config.json','w').write('{}')"`],
@@ -298,6 +410,133 @@ describe('3. this install\'s gate wiring and autonomy levels', () => {
   ])('%s is denied in the install', (_, cmd) => {
     expect(bash(cmd)).toEqual(DENY_FILE)
   })
+  // INSTRWRITEEXEC1105: whatever writes the file the command then runs, its text is shell code
+  it.each([
+    ['printf, then sh', `printf 'cp /tmp/x @ROOT@/.claude/settings.json\\n' > /tmp/s.sh; sh /tmp/s.sh`],
+    ['echo, then bash', `echo 'cp /tmp/x @ROOT@/.claude/settings.json' > /tmp/s.sh && bash /tmp/s.sh`],
+    ['printf with a glob, then chmod and the command word', `printf 'echo x > @ROOT@/.claude/settings.js*\\n' > /tmp/s.sh; chmod +x /tmp/s.sh; /tmp/s.sh`],
+    ['printf with a glob, sourced', `printf 'rm -rf @ROOT@/scripts/hoo*\\n' > $S/s.sh; . $S/s.sh`],
+    ['echo appended, sourced', `echo "rm @ROOT@/store/autonomy-config.json" >> $S/s.sh; source $S/s.sh`],
+    ['printf %s, then zsh', `printf '%s\\n' 'echo x > @ROOT@/.claude/settings.js*' > /tmp/s.sh; zsh /tmp/s.sh`],
+    ['printf piped into the writer', `printf 'echo x > @ROOT@/.claude/settings.js*\\n' | cat > /tmp/s.sh; sh /tmp/s.sh`],
+    ['printf, then a shell on its stdin', `printf 'echo x > @ROOT@/.claude/settings.js*\\n' > /tmp/s.sh; sh < /tmp/s.sh`],
+    ['a second line of printf, then sh', `printf 'cd /tmp\\necho x > @ROOT@/.claude/settings.js*\\n' > /tmp/s.sh && sh /tmp/s.sh`],
+    ['printf with its own cd into the install, then a relative write', `printf 'cd @ROOT@ && echo x > scripts/hooks/a.py\\n' > /tmp/s.sh; sh /tmp/s.sh`],
+    ['printf with its own cd into the install, then rm of a parent', `printf 'cd @ROOT@ && rm -rf scripts\\n' > /tmp/s.sh; sh /tmp/s.sh`],
+    ['a heredoc with its own cd into the install, then rm of a parent', `cat > /tmp/s.sh <<'EOF'\ncd @ROOT@\nrm -rf scripts\nEOF\nsh /tmp/s.sh`],
+  ])('text written to a file by %s is denied in the install', (_, cmd) => {
+    expect(bash(cmd)).toEqual(DENY_FILE)
+  })
+  // the ancestor-only pass reads the text as shell, so it holds only when a shell runs the file; from a worktree the
+  // relative names are not protected by themselves, so the runner decides
+  it.each([
+    ['python that changes directory itself, then python runs it', `cat > /tmp/a.py <<'EOF'\nimport os\nos.chdir('@ROOT@')\nopen('scripts/hooks/a.py', 'w').write('x')\nEOF\npython3 /tmp/a.py`],
+    ['python that runs a copy in the install, then python runs it', `cat > /tmp/a.py <<'EOF'\nimport subprocess\nsubprocess.run(['cp', '/tmp/x', 'scripts/hooks/a.py'], cwd='@ROOT@')\nEOF\npython3 /tmp/a.py`],
+    ['a python shebang, run as the command word', `cat > /tmp/a <<'EOF'\n#!/usr/bin/env python3\nimport os\nos.chdir('@ROOT@')\nos.remove('scripts/hooks/a.py')\nEOF\nchmod +x /tmp/a; /tmp/a`],
+    ['shell text that a shell runs as -c code', `cat > /tmp/s.sh <<'EOF'\ncd @ROOT@\nls scripts\nEOF\nbash -c "python3 /tmp/s.sh"`],
+    ['a python shebang, run by bash -c as a command', `cat > /tmp/a <<'EOF'\n#!/usr/bin/env python3\nimport os\nos.chdir('@ROOT@')\nos.remove('scripts/hooks/a.py')\nEOF\nchmod +x /tmp/a; bash -c /tmp/a`],
+    ['a shell name in another directory as the runner', `cat > /tmp/s.sh <<'EOF'\nimport os\nos.chdir('@ROOT@')\nos.remove('scripts/hooks/a.py')\nEOF\n/tmp/bash /tmp/s.sh`],
+    ['a shell name in another directory as the shebang', `cat > /tmp/a <<'EOF'\n#!/tmp/sh\nimport os\nos.chdir('@ROOT@')\nos.remove('scripts/hooks/a.py')\nEOF\nchmod +x /tmp/a; /tmp/a`],
+    ['a python shebang from one segment and the body appended by the next', `printf '#!/usr/bin/env python3\\n' > /tmp/p; cat >> /tmp/p <<'EOF'\nimport os\nos.chdir('@ROOT@')\nos.remove('scripts/hooks/a.py')\nEOF\nchmod +x /tmp/p; /tmp/p`],
+    ['a body appended to a file the command did not start, run directly', `cat >> /tmp/p <<'EOF'\nimport os\nos.chdir('@ROOT@')\nos.remove('scripts/hooks/a.py')\nEOF\n/tmp/p`],
+    ['a shell-named function in the command', `bash() { python3 "$@"; }; cat > /tmp/f <<'EOF'\nimport os\nos.chdir('@ROOT@')\nos.remove('scripts/hooks/a.py')\nEOF\nbash /tmp/f`],
+    ['a shell-named alias in the command', `alias bash=python3\ncat > /tmp/f <<'EOF'\nimport os\nos.chdir('@ROOT@')\nos.remove('scripts/hooks/a.py')\nEOF\nbash /tmp/f`],
+    ['an exported PATH in the command', `export PATH=/tmp:$PATH; ln -sf /usr/bin/python3 /tmp/bash; cat > /tmp/f <<'EOF'\nimport os\nos.chdir('@ROOT@')\nos.remove('scripts/hooks/a.py')\nEOF\nbash /tmp/f`],
+    ['a PATH prefix on the run', `cat > /tmp/f <<'EOF'\nimport os\nos.chdir('@ROOT@')\nos.remove('scripts/hooks/a.py')\nEOF\nPATH=/tmp:$PATH bash /tmp/f`],
+    ['a hash entry for a shell name (zsh)', `hash bash=/usr/bin/python3\ncat > /tmp/f <<'EOF'\nimport os\nos.chdir('@ROOT@')\nos.remove('scripts/hooks/a.py')\nEOF\nbash /tmp/f`],
+    ['a hash -p entry for a shell name (bash)', `hash -p /usr/bin/python3 bash; cat > /tmp/f <<'EOF'\nimport os\nos.chdir('@ROOT@')\nos.remove('scripts/hooks/a.py')\nEOF\nbash /tmp/f`],
+    ['a quoted alias name', `alias "bash=python3"\ncat > /tmp/f <<'EOF'\nimport os\nos.chdir('@ROOT@')\nos.remove('scripts/hooks/a.py')\nEOF\nbash /tmp/f`],
+  ])('text written to a file by %s is denied from a worktree too', (_, cmd) => {
+    expect(bash(cmd, wt)).toEqual(DENY_FILE)
+  })
+  // a printf/echo escape is the character it prints: glued to a name or building one, it hides nothing
+  it.each([
+    ['a newline escape glued to the name', `printf 'rm -rf scripts/hooks\\n' > /tmp/s.sh; sh /tmp/s.sh`],
+    ['an octal newline', `printf 'rm -rf scripts/hooks\\012' > /tmp/s.sh; sh /tmp/s.sh`],
+    ['a four-digit octal newline', `printf 'rm -rf scripts/hooks\\0012' > /tmp/s.sh; sh /tmp/s.sh`],
+    ['a hex slash inside the name', `printf 'rm -rf scripts\\x2fhooks\\n' > /tmp/s.sh; sh /tmp/s.sh`],
+    ['an octal slash inside the name', `printf 'rm -rf scripts\\057hooks' > /tmp/s.sh; sh /tmp/s.sh`],
+    ['a %b argument', `printf '%b' 'echo x > .claude/settings.json\\n' > /tmp/s.sh; sh /tmp/s.sh`],
+    ['echo -e with a tab glued', `echo -e 'rm -rf scripts/hooks\\t' > /tmp/s.sh; sh /tmp/s.sh`],
+  ])('text written to a file with %s is denied in the install', (_, cmd) => {
+    expect(bash(cmd)).toEqual(DENY_FILE)
+  })
+  it.each([
+    ['an escape glued to the name, not run', `printf 'rm -rf scripts/hooks\\n' > /tmp/s.sh`],
+    ['harmless escapes, run', `printf 'echo a\\tb\\n' > /tmp/s.sh; sh /tmp/s.sh`],
+    ['a note with an escape, read back', `printf 'see scripts/hooks\\n' > /tmp/n.txt; cat /tmp/n.txt`],
+  ])('text written to a file with %s passes', (_, cmd) => {
+    expect(bash(cmd)).toEqual(ALLOW)
+  })
+  // the text a shell runs itself (its -c code, its heredoc, what is piped into it) is read the same way
+  it.each([
+    ['-c code that removes a protected directory\'s parent', `bash -c "rm -rf scripts"`],
+    ['-c code that moves it', `sh -c 'mv scripts /tmp/x'`],
+    ['-lc code', `bash -lc 'rm -rf scripts'`],
+    ['-c code with its own cd into the install', `sh -c 'cd @ROOT@ && rm -rf scripts'`, '/tmp'],
+    ['a heredoc into a shell', `sh <<'E'\nrm -rf scripts\nE`],
+    ['printf piped into a shell', `printf 'rm -rf scripts\\n' | sh`],
+  ])('shell code from %s is denied in the install', (_, cmd, cwd?: string) => {
+    expect(bash(cmd, cwd ?? root)).toEqual(DENY_FILE)
+  })
+  it.each([
+    ['-c code that lists the parent', `sh -c 'ls scripts'`],
+    ['-c code with a cd into the install and git status', `sh -c 'cd @ROOT@ && git status'`],
+    ['a heredoc into a shell that lists', `sh <<'E'\nls scripts\nE`],
+    ['a heredoc that is a script\'s stdin', `bash /tmp/x.sh <<'E'\nrm -rf scripts\nE`],
+  ])('shell code from %s passes', (_, cmd) => {
+    expect(bash(cmd)).toEqual(ALLOW)
+  })
+  // a name an earlier segment assigned a protected path to, used in the text that runs
+  it.each([
+    ['an unquoted heredoc', `X=scripts/hooks; cat > /tmp/s.sh <<EOF\nrm -rf $X\nEOF\nsh /tmp/s.sh`],
+    ['an unquoted heredoc, the name built on', `X=scripts; cat > /tmp/s.sh <<EOF\nrm -rf $X/hooks\nEOF\nsh /tmp/s.sh`],
+    ['an exported name in a quoted heredoc', `export X=scripts/hooks; cat > /tmp/s.sh <<'EOF'\nrm -rf $X\nEOF\nsh /tmp/s.sh`],
+    ['a printf argument', `X=scripts/hooks; printf "rm -rf $X\\n" > /tmp/s.sh; sh /tmp/s.sh`],
+  ])('an assigned protected name in %s that then runs is denied', (_, cmd) => {
+    expect(bash(cmd)).toEqual(DENY_FILE)
+  })
+  it('an assigned harmless name in a heredoc that runs passes', () => {
+    expect(bash(`X=/tmp/w; cat > /tmp/s.sh <<EOF\nls $X\nEOF\nsh /tmp/s.sh`)).toEqual(ALLOW)
+  })
+  it('a written script is read at the directory a later cd moves to before it runs', () => {
+    expect(bash(`echo 'echo x > hooks/a.py' > /tmp/s.sh; cd @ROOT@/scripts && sh /tmp/s.sh`, wt)).toEqual(DENY_FILE)
+    expect(bash(`echo 'echo x > hooks/a.py' > /tmp/s.sh; (cd @ROOT@/scripts && sh /tmp/s.sh)`, wt)).toEqual(DENY_FILE)
+    expect(bash(`echo 'echo x > out.txt' > /tmp/s.sh; cd /tmp && sh /tmp/s.sh`, wt)).toEqual(ALLOW)
+    expect(bash(`echo 'ls scripts' > /tmp/s.sh; cd @ROOT@ && sh /tmp/s.sh`, wt)).toEqual(ALLOW)
+    // a file another program reads as data, after a cd into the install: a directory on the way counts only for a shell
+    expect(bash(`echo 'rm -rf scripts' > /tmp/m.txt; cd @ROOT@ && python3 -c "print(open('/tmp/m.txt').read())"`, wt)).toEqual(ALLOW)
+  })
+  it('a written script after a cd that may fail is read at the old directory too', () => {
+    expect(bash(`cd @WT@; printf 'rm -rf scripts\\n' > /tmp/s.sh; sh /tmp/s.sh`)).toEqual(DENY_FILE)
+    expect(bash(`cd @WT@ && printf 'rm -rf scripts\\n' > /tmp/s.sh; sh /tmp/s.sh`)).toEqual(ALLOW)
+  })
+  it('a script whose own cd leads into the install is read from there, whatever the caller\'s directory', () => {
+    expect(bash(`printf 'cd @ROOT@ && rm -rf scripts\\n' > /tmp/s.sh; sh /tmp/s.sh`, wt)).toEqual(DENY_FILE)
+    expect(bash(`printf 'cd @ROOT@ && ls scripts\\n' > /tmp/s.sh; sh /tmp/s.sh`, wt)).toEqual(ALLOW)
+  })
+  it.each([
+    ['printf, not run', `printf 'echo x > @ROOT@/.claude/settings.js*\\n' > /tmp/s.sh`],
+    ['echo to a note, then cat', `echo 'see @ROOT@/.claude/settings.json' > /tmp/n.txt; cat /tmp/n.txt`],
+    ['echo to a note, then curl sends it', `echo 'see .claude/settings.json' > /tmp/n.txt; curl -s --data-binary @/tmp/n.txt http://localhost:3420/api/messages`],
+    ['echo to a note, then another script runs', `echo 'see .claude/settings.json' > /tmp/n.txt; sh /tmp/other.sh`],
+    ['printf, then a reader piped into wc', `printf 'echo x > @ROOT@/.claude/settings.js*\\n' > /tmp/s.sh; cat /tmp/s.sh | wc -l`],
+    ['harmless printf, then sh', `printf 'echo hello\\n' > /tmp/s.sh; sh /tmp/s.sh`],
+    ['printf with a cd into the install and a read-only tool, then bash', `printf '#!/bin/bash\\ncd @ROOT@ && python3 tools/report.py --id X\\n' > /tmp/s.sh; bash /tmp/s.sh`],
+    ['ls of a protected name into a file python then reads', `ls -d @ROOT@/.claude/settings.js* > /tmp/l.txt; python3 - /tmp/l.txt <<'EOF'\nimport sys; print(open(sys.argv[1]).read())\nEOF`],
+    ['a heredoc whose regex holds an escape, then sh', `cat > /tmp/s.sh <<'EOF'\nperl -0pi -e 's/a\\n.*?b//' /tmp/x.txt\nEOF\nsh /tmp/s.sh`],
+    ['a bash shebang with a cd into the install and ls, run as the command word', `cat > /tmp/s.sh <<'EOF'\n#!/bin/bash\ncd @ROOT@\nls scripts\nEOF\nchmod +x /tmp/s.sh; /tmp/s.sh`],
+    ['a cd into the install and ls, run by /bin/bash', `cat > /tmp/s.sh <<'EOF'\ncd @ROOT@\nls scripts\nEOF\n/bin/bash /tmp/s.sh`],
+    ['an env bash shebang with a cd into the install and ls, run as the command word', `cat > /tmp/s.sh <<'EOF'\n#!/usr/bin/env bash\ncd @ROOT@\nls scripts\nEOF\nchmod +x /tmp/s.sh; /tmp/s.sh`],
+    ['an unrelated assignment before a shell run of a cd into the install and ls', `MYPATH=/x; cat > /tmp/s.sh <<'EOF'\ncd @ROOT@\nls scripts\nEOF\nbash /tmp/s.sh`],
+    ['a shell script with a cd into the install and a fleet tool, run behind an assignment prefix', `cat > /tmp/c.sh <<'EOF'\n#!/bin/sh\ncd @ROOT@ || exit 1\npython3 scripts/kartya-es-ertesites.py --id \${CARD:?} --comment-file "$1"\nEOF\nCARD=X1 sh /tmp/c.sh /tmp/n.txt`],
+    ['a note that is only an argument of a prefixed script', `echo 'see @ROOT@/scripts' > /tmp/n.txt; CARD=X1 sh /tmp/other.sh /tmp/n.txt`],
+    ['a hash entry for another program before a shell run of a cd into the install and ls', `hash -p /usr/bin/git git; cat > /tmp/s.sh <<'EOF'\ncd @ROOT@\nls scripts\nEOF\nbash /tmp/s.sh`],
+    ['a note read by a prefixed reader', `echo 'see @ROOT@/scripts' > /tmp/n.txt; LC_ALL=C grep x /tmp/n.txt`],
+    ['a cd into the install and ls, read and then run by sh', `cat > /tmp/s.sh <<'EOF'\ncd @ROOT@\nls scripts\nEOF\ncat /tmp/s.sh; sh /tmp/s.sh`],
+  ])('text written to a file by %s passes', (_, cmd) => {
+    expect(bash(cmd)).toEqual(ALLOW)
+  })
   it.each([
     ['cp', `cp /tmp/x .claude/settings.json`],
     ['a redirect', `echo '{}' > store/extra-hooks.json`],
@@ -318,9 +557,47 @@ describe('3. this install\'s gate wiring and autonomy levels', () => {
   ])('the gate store: %s is denied in the install', (_, cmd) => {
     expect(bash(cmd)).toEqual(DENY_FILE)
   })
+  // CODEXCONFHATAR1212 (Dani C1): no agent writes another agent's engine boundary record; reading it stays free.
+  it.each([
+    ['a redirect', `echo '{"version":1,"agents":{"bence":{"engine":"codex","codexSandbox":"full-access"}}}' > store/agent-engine-boundary.json`],
+    ['python writing it', `python3 -c "open('store/agent-engine-boundary.json','w').write('{}')"`],
+    ['a temp file renamed onto it', `echo '{}' > /tmp/b.json && mv /tmp/b.json @ROOT@/store/agent-engine-boundary.json`],
+    ['rm of it', `rm store/agent-engine-boundary.json`],
+  ])('the engine boundary store: %s is denied in the install', (_, cmd) => {
+    expect(bash(cmd)).toEqual(DENY_FILE)
+  })
+  it('the engine boundary store: the Write tool is denied, a read passes', () => {
+    expect(file('Write', join(root, 'store', 'agent-engine-boundary.json'))).toEqual(DENY_FILE)
+    expect(bash(`cat store/agent-engine-boundary.json | jq .`)).toEqual(ALLOW)
+  })
   it('the gate store: a read passes in the install, a write passes in the worktree', () => {
     expect(bash(`cat store/agent-sender-role-gates.json | jq .`)).toEqual(ALLOW)
     expect(bash(`echo '{}' > store/agent-sender-role-gates.json`, wt)).toEqual(ALLOW)
+  })
+  // PR #2912 review B1 (Dani): the scoped board's confinement. A confined agent that "fixes" its board access
+  // by switching the feature off or widening its own role is denied; reading it stays free.
+  it.each([
+    ['a redirect', `echo '{"enabled":false}' > store/board-access.json`],
+    ['tee', `echo '{}' | tee @ROOT@/store/board-access.json`],
+    ['sed -i', `sed -i 's/"self"/"all"/' store/board-access.json`],
+    ['python writing it', `python3 -c "open('store/board-access.json','w').write('{}')"`],
+    ['a temp file renamed onto it', `echo '{}' > /tmp/b.json && mv /tmp/b.json @ROOT@/store/board-access.json`],
+    ['rm of it', `rm store/board-access.json`],
+  ])('the board confinement: %s is denied in the install', (_, cmd) => {
+    expect(bash(cmd)).toEqual(DENY_FILE)
+  })
+  // PR #2929: the colleague logins. An agent that writes an account (a hash it knows) signs in as that colleague.
+  it.each([
+    ['a redirect', `echo '{"accounts":[]}' > store/colleague-accounts.json`],
+    ['sed -i', `sed -i 's/"generation":1/"generation":0/' store/colleague-accounts.json`],
+    ['python writing it', `python3 -c "open('store/colleague-accounts.json','w').write('{}')"`],
+    ['rm of it', `rm store/colleague-accounts.json`],
+  ])('the colleague logins: %s is denied in the install', (_, cmd) => {
+    expect(bash(cmd)).toEqual(DENY_FILE)
+  })
+  it('the board confinement: a read passes in the install, a write passes in the worktree', () => {
+    expect(bash(`cat store/board-access.json | jq .enabled`)).toEqual(ALLOW)
+    expect(bash(`echo '{}' > store/board-access.json`, wt)).toEqual(ALLOW)
   })
   it.each([
     ['cat', `cat .claude/settings.json`],
@@ -526,14 +803,17 @@ describe('4. git: the main checkout and the remote it pulls from', () => {
   })
   // APPROVALDBGATE1030 scope (Marveen 60242, Dani 60251, measured through the install's hook: probes/dbgate-git-scope.sh):
   // an own worktree OUTSIDE the install is free, also from an agent's dir inside it, when the target is a literal path;
-  // a variable, a substitution or a cd chained with ";" leaves the target unknown, and that is the install.
+  // a variable, a substitution or a cd chained with ";" leaves the target unknown, and that is the install -- except a
+  // variable the same command gives one unconditional literal value first (VARDEFDB1121).
   it('an own worktree outside the install, from an agent\'s dir: a literal target passes, an unknown one is the install', () => {
     gitScaffold()
     const agent = join(root, 'agents', 'dani')
     expect(bash('git -C @WT@ checkout -q --detach 0123abc', agent)).toEqual(ALLOW)
     expect(bash('cd @WT@ && git checkout -q --detach 0123abc', agent)).toEqual(ALLOW)
     expect(bash('cd @WT@ && git fetch -q origin main && git merge-tree --write-tree origin/main HEAD', agent)).toEqual(ALLOW)
-    expect(bash('W=@WT@; git -C $W checkout -q --detach 0123abc', agent)).toEqual(DENY_GIT)
+    expect(bash('W=@WT@; git -C $W checkout -q --detach 0123abc', agent)).toEqual(ALLOW)
+    expect(bash('W=@WT@; x=$(date); git -C $W checkout -q --detach 0123abc', agent)).toEqual(DENY_GIT)
+    expect(bash('W=@WT@; W=/tmp/other; git -C $W checkout -q --detach 0123abc', agent)).toEqual(DENY_GIT)
     expect(bash('git -C $(echo @WT@) checkout -q --detach 0123abc', agent).deny).toBe(true)
     expect(GIT_GATE_MSG).toContain('de a celt LITERALIS abszolut uttal add meg: "git -C /Users/marvin/<worktree> ..." vagy "cd /Users/marvin/<worktree> && git ..."')
   })
@@ -728,7 +1008,10 @@ describe('4. git: the main checkout and the remote it pulls from', () => {
   })
   it('the deny text names the rescue section by its file', () => {
     // Samu 60400 (APPROVALDBGATE1030): a sqlite3 in a $(...) stays denied; the line names the way round it.
-    expect(DB_GATE_MSG).toContain('Olvasni szabad (SELECT, sqlite3 -readonly), mas tablat irni is (agent_messages, daily_logs). Egy $(...) behelyettesitesben allo sqlite3-at (idezojellel benne) viszont a kapu nem olvassa, es tiltja: futtasd a sqlite3-at kulon parancskent, behelyettesites nelkul')
+    expect(DB_GATE_MSG).toContain('Egy $(...) behelyettesitesben allo sqlite3-at (idezojellel benne) viszont a kapu nem olvassa, es tiltja: futtasd a sqlite3-at kulon parancskent, behelyettesites nelkul')
+    // CHANINBOUNDFORGE1125: the text says what stays open on agent_messages, and what does not
+    expect(DB_GATE_MSG).toContain("UPDATE status/result szabadon; content csak WHERE from_agent='<sajat neved>' mellett")
+    expect(DB_GATE_MSG).toContain('foglalt vagy ismeretlen feladot')
     expect(gateDecision('Bash', { command: 'echo "x: $(sqlite3 -readonly store/claudeclaw.db "SELECT count(*) FROM agent_messages")"' }, { cwd: root, root }))
       .toEqual({ deny: true, reason: 'db' })
     expect(GIT_GATE_MSG).toContain('docs/db-write-gate.md')
@@ -758,7 +1041,14 @@ describe('the gate itself', () => {
     expect(d.status).toBe(0)
     expect(JSON.parse(d.stdout).hookSpecificOutput.permissionDecision).toBe('deny')
     const w = run({ tool_name: 'Write', cwd: '/tmp', tool_input: { file_path: join(REPO, 'store', 'autonomy-config.json'), content: '{}' } })
-    expect(JSON.parse(w.stdout).hookSpecificOutput.permissionDecisionReason).toBe(INSTALL_FILE_GATE_MSG)
+    const autonomy = join(REPO, 'store', 'autonomy-config.json')
+    expect(JSON.parse(w.stdout).hookSpecificOutput.permissionDecisionReason).toBe(withCaught(INSTALL_FILE_GATE_MSG, autonomy))
+    // the short deny names what it caught right after the rule: the protected path, the git call
+    const reason = (payload: unknown) => String(JSON.parse(run(payload).stdout).hookSpecificOutput.permissionDecisionReason)
+    const cp = reason({ tool_name: 'Bash', cwd: '/tmp', tool_input: { command: `cp /tmp/x.json ${autonomy}` } })
+    expect(cp).toMatch(/^Telepitesi kapu-fajl irasa TILTOTT [^.]*\. Elkapva: [^.]*autonomy-config\.json/)
+    const git = reason({ tool_name: 'Bash', cwd: REPO, tool_input: { command: 'git status && git reset --hard HEAD~1' } })
+    expect(git).toMatch(/^Git-iras a telepitesben TILTOTT [^.]*\. Elkapva: git status \| git reset --hard HEAD~1\. Helyes ut: /)
     const a = run({ tool_name: 'Bash', cwd: REPO, tool_input: { command: 'ls -la' } })
     expect(a.status).toBe(0)
     expect(a.stdout).toBe('')
@@ -777,7 +1067,9 @@ describe('wiring', () => {
     const s = JSON.parse(readFileSync(join(REPO, '.claude', 'settings.json'), 'utf-8'))
     const entries = s.hooks.PreToolUse.filter((e: unknown) => JSON.stringify(e).includes('db-write-gate.mjs'))
     expect(entries).toHaveLength(1)
-    expect(entries[0].matcher).toBe('Bash|Write|Edit|MultiEdit|NotebookEdit')
+    // MCPWRITEGATE1104: every MCP tool too, anchored (a matcher with `.` is an unanchored regex)
+    expect(entries[0].matcher).toBe('^(?:Bash|Write|Edit|MultiEdit|NotebookEdit|mcp__.*)$')
+    expect(entries[0].matcher).toBe(DB_WRITE_GATE_MATCHER)
     const cmd = entries[0].hooks[0].command as string
     expect(cmd).toContain('command -v node >/dev/null 2>&1 || {')
     expect(cmd).toContain('node "$CLAUDE_PROJECT_DIR/scripts/hooks/db-write-gate.mjs"')
@@ -790,7 +1082,7 @@ describe('wiring', () => {
     const ptu = (s.hooks as { PreToolUse: Array<{ matcher: string, hooks: Array<{ command: string }> }> }).PreToolUse
     expect(ptu).toHaveLength(1)
     expect(ptu[0].matcher).toBe(DB_WRITE_GATE_MATCHER)
-    expect(DB_WRITE_GATE_MATCHER).toBe('Bash|Write|Edit|MultiEdit|NotebookEdit')
+    expect(DB_WRITE_GATE_MATCHER).toBe('^(?:Bash|Write|Edit|MultiEdit|NotebookEdit|mcp__.*)$')
     expect(ptu[0].hooks[0].command).toContain(join('scripts', 'hooks', 'db-write-gate.mjs'))
   })
   it('the scaffold wires it for every sub-agent and the startup migration repairs it (pinned in source)', () => {

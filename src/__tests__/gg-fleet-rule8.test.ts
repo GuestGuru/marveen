@@ -144,7 +144,8 @@ describe('generateClaudeMd prompt: rule 8 comes from the fork module', () => {
     // `name` is generateClaudeMd()'s first parameter: the NEW agent's id. Passing
     // MAIN_AGENT_ID here would generate a rule telling every colleague to use the
     // main agent's token -- the precise inversion of the rule.
-    expect(src).toMatch(/ggFleetRule8\(\{[^}]*agentId:\s*name[^}]*\}\)/)
+    // v1.56: the rules moved into fleetBaseRulesTemplate(i), where the new agent's id is i.agentName.
+    expect(src).toMatch(/ggFleetRule8\(\{[^}]*agentId:\s*(?:name|i\.agentName)[^}]*\}\)/)
   })
 
   it('keeps rule 7 interpolated too, so 8 did not displace it', () => {

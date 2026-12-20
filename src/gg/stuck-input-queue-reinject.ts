@@ -64,12 +64,26 @@ export interface QueuedFrame {
   text: string
 }
 
+// v1.56 merge: the row carries the signed-row fields too, because upstream's
+// classifyAgentMessage (HMACINBOUND1125) now takes the ROW and grants the owner's
+// voice only to a server-signed, not-replayed row. Rebuilding the frame through the
+// same classifier keeps the re-inject from ever framing a row MORE trusted than
+// the router would (an already-delivered owner row reads as replayed -> untrusted,
+// so the rebuilt frame can only be equal or weaker, never stronger).
 interface DeliveredRow {
   id: number
   from_agent: string
   to_agent: string
   content: string
   origin_note: string | null
+  // Optional so a hand-built row (tests) still renders; a missing field only
+  // makes the signature check fail, i.e. the frame gets weaker, never stronger.
+  created_at?: number
+  stop_authorized?: number | null
+  urgent?: number | null
+  priority?: number | null
+  affects_current_work?: string | null
+  inbound_sig?: string | null
 }
 
 /**
@@ -109,7 +123,7 @@ export function deliveredEndsWithParkedTail(
  * must never be wrapped -- same contract as the router).
  */
 export function renderDeliveredFrame(row: DeliveredRow): string | null {
-  const cls = classifyAgentMessage(row.from_agent, row.to_agent)
+  const cls = classifyAgentMessage({ ...row, created_at: row.created_at ?? 0 })
   if (!cls) return null
   const { prefix, wrapped } = wrapAgentMessageForDelivery(
     cls.category,
@@ -138,7 +152,8 @@ export function recentDeliveredRows(
   const cutoff = Math.floor((now - lookbackMs) / 1000)
   return getDb()
     .prepare(
-      `SELECT id, from_agent, to_agent, content, origin_note
+      `SELECT id, from_agent, to_agent, content, origin_note,
+              created_at, stop_authorized, urgent, priority, affects_current_work, inbound_sig
          FROM agent_messages
         WHERE to_agent = ? AND status = 'delivered'
           AND COALESCE(delivered_at, created_at) >= ?
