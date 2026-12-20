@@ -75,7 +75,28 @@ export type PaneState = 'idle' | 'busy' | 'typing' | 'unknown' | 'error'
 // scrollback still will not match; it needs the shift+tab hint or a `·`
 // separated idle action, which is UI chrome that prose does not carry.
 // `← for agents` is the FleetView tail on current builds; older tails kept.
-const IDLE_FOOTER_RX = /(?:[A-Za-z][\w-]* ){1,3}on(?: \(shift\+tab to cycle\)| · [^\n]*?(?:ctrl\+t|↓ to manage|← for agents))|\? for shortcuts/
+// THE TAIL IS NOT ALWAYS THERE, AND A FOOTER WITHOUT ONE IS STILL A FOOTER
+// (measured 2026-10-24 on agent-helga, a strict-profile agent). Her live footer
+// read exactly `  ⏸ manual mode on` -- no shift+tab hint, no `·`-separated
+// action -- so every branch above missed it, the pane read 'unknown', and the
+// router refused to deliver. The hole is not cosmetic and not transient: the
+// agent launches without `--dangerously-skip-permissions` BECAUSE its security
+// profile is strict (agent-process.ts: `permissionMode === 'strict'` drops the
+// flag), so this footer shape is what that agent renders ALWAYS. A restart does
+// not fix it; her last successful delivery was 2026-09-23.
+// The fix keeps the anti-prose guard but moves the anchor from the TAIL to the
+// MODE GLYPH: `⏸` / `⏵` is UI chrome that scrollback prose does not carry, and
+// Claude Code renders it immediately before the mode phrase. A quoted
+// "bypass permissions on" in a log line still does not match, because it has no
+// glyph. Same reasoning as the tails, different piece of chrome.
+// The glyph branch requires the mode to END THE LINE. Without that it also
+// swallowed the half-rendered shells footer (`⏵⏵ bypass permissions on · 1 shell`),
+// which the suite pins as 'unknown' on purpose: a truncated tail is a mid-render
+// frame, not an idle surface. Caught by that very test on the first run of this
+// change. So: glyph + mode + end of line = tail-less footer; glyph + mode + a
+// PARTIAL tail stays rejected, and a COMPLETE tail is matched by the branches above.
+const IDLE_FOOTER_GLYPH_MODE_RX = /[⏸⏵]+ ((?:[A-Za-z][\w-]* ){1,3})on[ \t]*(?:\r?\n|$)/
+const IDLE_FOOTER_RX = /(?:[A-Za-z][\w-]* ){1,3}on(?: \(shift\+tab to cycle\)| · [^\n]*?(?:ctrl\+t|↓ to manage|← for agents))|[⏸⏵]+ (?:[A-Za-z][\w-]* ){1,3}on[ \t]*(?:\r?\n|$)|\? for shortcuts/
 
 // tmux clips the footer to the pane width and marks the cut with `…`, so on a
 // narrow pane the required tail arrives as `← for agen…` and IDLE_FOOTER_RX
@@ -118,24 +139,125 @@ const FOOTER_SHELL_TAIL_RX = new RegExp(
   String.raw`^\s*[\u23F5\u23F8]{1,2} (?:[A-Za-z][\w-]* ){1,3}on(?: \(shift\+tab to cycle\))? · ${FOOTER_COUNT}(?:(?: ·|,) ${FOOTER_COUNT})*\s*$`,
 )
 
+// PANEFOOTERQUOTE1114: how the LIVE footer line starts. Measured on Claude Code
+// 2.1.325 in six permission modes (manual, plan, accept edits, auto, don't ask,
+// bypass; 80 and 60 columns): two blanks, the mode glyph (one ⏸, or ⏵⏵), a blank.
+// The bare `? for shortcuts` footer of older builds starts with the hint itself.
+// A sentence that QUOTES the footer words (a message body, a log line, an echoed
+// command) does not start like this.
+const FOOTER_START_RX = /^\s*(?:[⏵⏸]{1,2} |\? for shortcuts)/
+
+// Codex CLI 0.174.0, after its first turn, draws its whole idle footer as exactly
+// `  ← for agents · ? for shortcuts` (captured at 120, 80, 60 and 40 columns).
+// IDLE_FOOTER_RX finds the shortcuts words, but the arrow lead is not a
+// FOOTER_START_RX shape. The COMPLETE row only, blanks allowed at its edges: a
+// sentence that carries the row's words, or a partial hint, is not a footer.
+// Codex 0.172.0 (captured, #3490) right-aligns more on the same row after a
+// wide gap: `⚠ 1 warning · f2 to view` when it falls back to its bundled
+// bubblewrap; the source also puts the context indicator there. A right-hand
+// part after two or more blanks is allowed; one blank and more words is not.
+const CODEX_IDLE_FOOTER_RX = /^\s*← for agents · \? for shortcuts(?: {2,}\S.*)?\s*$/
+
+// Issue #3490: Codex CLI 0.172 draws its composer WITHOUT the rules 0.174
+// frames it with: the `›` row, then the status row, then the idle hint
+// (shape from the bug report, not a capture of ours). Text after `›` is
+// either a draft or the placeholder, and a plain capture cannot tell them
+// apart; the placeholder is drawn DIM (read from the 0.172.0 source,
+// chat_composer.rs) while the status row and the hint are not, so any text
+// reads as a draft here and the readiness check's dim-stripped re-read
+// (idleConsideringDimGhost) is what turns a placeholder-only composer idle.
+// No placeholder sentence is matched. Walking up from the footer over at most
+// CODEX_UNFRAMED_MAX_ROWS non-blank rows: a rule before the `›` row means the
+// framed layout (left to the box logic below); no `›` row means the composer
+// was not found. More than one non-blank row between `›` and the footer is
+// read as a multi-line draft: the dangerous reading is a false empty one.
+const CODEX_UNFRAMED_MAX_ROWS = 4
+
+function codexUnframedComposerDraft(lines: string[], footerIdx: number): 'framed' | 'missing' | 'draft' | 'empty' {
+  let between = 0
+  for (let i = footerIdx - 1; i >= 0; i--) {
+    const row = stripAllAnsi(lines[i])
+    if (row.trim() === '') continue
+    if (BOX_SEP_RX.test(row)) return 'framed'
+    const prompt = /^[ \t]*›(.*)$/.exec(row)
+    if (prompt) return prompt[1].trim() !== '' || between > 1 ? 'draft' : 'empty'
+    if (++between >= CODEX_UNFRAMED_MAX_ROWS) return 'missing'
+  }
+  return 'missing'
+}
+
+function isLiveFooterLine(line: string): boolean {
+  const stripped = stripAllAnsi(line)
+  return IDLE_FOOTER_RX.test(line) && (FOOTER_START_RX.test(stripped) || CODEX_IDLE_FOOTER_RX.test(stripped))
+}
+
 /**
- * Index of the idle footer line, or -1. The full footer may sit anywhere the
- * callers already accepted it; the tmux-clipped form and the bare background-
- * shell tail (VAGTECHIDLE1009) count ONLY as the last
- * non-empty line, which is where the live footer is drawn. A dialog replaces
- * the input box and footer, so its last line is the dialog's own hint, never
- * a clipped footer.
+ * Index of the idle footer line, or -1.
+ *
+ * PANEFOOTERQUOTE1114: the footer is looked for WHERE THE UI DRAWS IT, not on
+ * the first line of the pane that carries its words. Until this change the
+ * first matching line won, so a line that merely quoted the footer ("bypass
+ * permissions on (shift+tab to cycle)" in a message, `3 shells` in an old log
+ * line) became the footer: a parked message under it could not be read, a
+ * background-work count came from scrollback, and one such line above a real
+ * permission card made the pane read idle.
+ *   - With an input-box separator on screen (a column-0 rule): the footer is
+ *     the first line UNDER THE LAST separator that matches the footer pattern
+ *     AND starts like the live footer. Not "the line right under it": on the
+ *     quota wall a warning and a status line sit between the two.
+ *   - With no separator on screen: only the LAST non-empty line can be the
+ *     footer, under the same two tests.
+ *   - The tmux-clipped form and the bare background-shell tail
+ *     (VAGTECHIDLE1009) count ONLY as the last non-empty line, as before. A
+ *     dialog replaces the input box and footer, so its last line is the
+ *     dialog's own hint, never a clipped footer.
+ * Not solved here, and not solvable from the text: a line with the exact
+ * footer shape (same indent and glyph) inside a dialog card's body.
  */
 function idleFooterIndex(lines: string[]): number {
-  const full = lines.findIndex(l => IDLE_FOOTER_RX.test(l))
-  if (full >= 0) return full
   let last = lines.length - 1
   while (last >= 0 && lines[last].trim() === '') last--
-  return last >= 0 && (FOOTER_TRUNCATED_RX.test(lines[last]) || FOOTER_SHELL_TAIL_RX.test(lines[last])) ? last : -1
+  if (last < 0) return -1
+  let sep = last
+  while (sep >= 0 && !BOX_SEP_RX.test(lines[sep])) sep--
+  if (sep >= 0) {
+    for (let i = sep + 1; i <= last; i++) if (isLiveFooterLine(lines[i])) return i
+  } else if (isLiveFooterLine(lines[last])) {
+    return last
+  }
+  return FOOTER_TRUNCATED_RX.test(lines[last]) || FOOTER_SHELL_TAIL_RX.test(lines[last]) ? last : -1
 }
 
 function hasIdleFooter(lines: string[]): boolean {
   return idleFooterIndex(lines) >= 0
+}
+
+/**
+ * PANEFOOTEROUTSIDE1114: the live idle footer line, or null. The ONE footer
+ * anchor for consumers outside this module: channel-plugin-unlock calls it,
+ * and the two ports (scripts/stuck-modal-guard.sh `footer-line`,
+ * scripts/telegram-live-progress.py `live_footer_line`) re-implement exactly
+ * this over plain `capture-pane -p` text; a parity test runs all three over
+ * one corpus. Same lines as idleFooterIndex: no background-agent split, so a
+ * port does not need one (the footer sits above that block and under the last
+ * separator, where the search finds it).
+ */
+export function liveFooterLine(pane: string | null): string | null {
+  if (!pane) return null
+  const lines = pane.split('\n')
+  const idx = idleFooterIndex(lines)
+  return idx < 0 ? null : lines[idx]
+}
+
+/**
+ * PANEFOOTEROUTSIDE1114: true when a line on screen carries the footer words
+ * but no live footer is where the UI draws it -- a quoted footer above an open
+ * dialog, or a footer shape this module does not know. The stuck-session
+ * report names this cause instead of a bare 'unknown'.
+ */
+export function footerWordsOffAnchor(pane: string | null): boolean {
+  if (!pane || liveFooterLine(pane) !== null) return false
+  return pane.split('\n').some((line) => IDLE_FOOTER_RX.test(stripAllAnsi(line)))
 }
 
 /**
@@ -224,6 +346,10 @@ export function hasBackgroundWork(pane: string | null): boolean {
 // edit rather than a hunt for copies.
 const TURN_ELAPSED = String.raw`(?:\d+h\s*)?(?:\d+m\s*)?\d+s`
 
+// Codex-only copy of TURN_ELAPSED whose `\s` classes are `[ \t]`: `\s` also
+// spans line breaks, so a row split across two lines read as one live status.
+const CODEX_TURN_ELAPSED = TURN_ELAPSED.replace(/\\s/g, '[ \t]')
+
 const BUSY_INDICATORS: RegExp[] = [
   // NOTE: /\besc to interrupt\b/ is NOT in this list.
   // It is checked separately via BUSY_ESC_TO_INTERRUPT_RX scoped to the
@@ -274,6 +400,131 @@ const BUSY_INDICATORS: RegExp[] = [
 // in the scrollback from permanently pinning the session as busy
 // (observed incident: 81 consecutive scheduler retries on a report that
 // contained the phrase in its body).
+// Codex CLI 0.174.0 during a turn draws a status widget directly above the
+// framed composer: optional glyph (•, or the blinking ◦ frame, or none with
+// reduced motion), a variable header, a parenthesized elapsed timer, an
+// optional `• esc to interrupt`, and an optional ` · ...` inline suffix. Up to
+// three `└` detail rows may follow it. Each of those degrees of freedom made
+// the former single-literal pattern miss and the pane read idle mid-turn.
+// Both are anchored at both ends and apply to ONE row only: the caller hands
+// in the row it found at the composer, so a timer split across two rows never
+// joins, and a sentence that merely carries the words stays prose.
+// The header may itself carry parentheses (measured: "• Inspecting config
+// (TOML) (12s • esc to interrupt)"), at any depth or even unmatched ("•
+// Inspecting config (TOML (12s • esc to interrupt)"), so it is NOT parsed as a
+// parenthesis language: the header is any run free of newlines and the •/◦
+// quote glyphs, separated by horizontal whitespace, and the elapsed group is
+// simply the LAST `(elapsed)` group before the optional inline suffix.
+// Glyphs stay excluded from the header: a quoted bullet never becomes status.
+// The header is nonempty and carries no trailing whitespace of its own.
+const CODEX_STATUS_HEADER = String.raw`[^\n•◦]*[^\n•◦ \t]`
+const CODEX_STATUS_ROW_RX = new RegExp(
+  String.raw`^(?:[•◦][ \t]+)?${CODEX_STATUS_HEADER}[ \t]*\([ \t]*${CODEX_TURN_ELAPSED}[ \t]*(?:•[ \t]*esc to interrupt)?\)[ \t]*(?:·[ \t]*[^\n]*)?[ \t]*$`,
+)
+// Leading glyph + header + an opening parenthesis that never closes on the
+// row: an unknown or width-clipped status shape. Conservatively busy.
+const CODEX_STATUS_CLIPPED_ROW_RX = new RegExp(
+  String.raw`^[•◦][ \t]+${CODEX_STATUS_HEADER}[ \t]*\([^\n)]*$`,
+)
+const CODEX_STATUS_ELLIPSIS_ROW_RX = /^[•◦][ \t]+[^\n•◦]*[^\n•◦ \t]…[ \t]*$/
+// A detail row's wrapped continuation: four spaces of indent (two under the
+// marker's column, or the same under ordinary terminal left padding).
+const CODEX_DETAIL_HEAD_RX = /^[ \t]*└/
+const CODEX_DETAIL_CONTINUATION_RX = /^[ \t]{4,}(?!└)\S/
+// A wrapped status (`• Working (1m` / `16s • esc to interrupt)`) has its
+// second fragment at the composer, so position anchoring alone keeps it idle
+// without whitelisting the first fragment: an unknown or clipped shape sitting
+// directly above the composer is always busy.
+
+function isCodexStatusRow(row: string): boolean {
+  row = row.replace(/^[ \t]+|[ \t]+$/g, '')
+  if (CODEX_STATUS_ROW_RX.test(row)) return true
+  if (CODEX_STATUS_CLIPPED_ROW_RX.test(row)) return true
+  if (CODEX_STATUS_ELLIPSIS_ROW_RX.test(row)) return true
+  return false
+}
+
+/**
+ * Is a Codex turn-status row drawn immediately above the live Codex composer?
+ *
+ * Position contract, not a text search: the pane is located, never scanned.
+ *  - The footer, when present, must be the exact Codex idle hint
+ *    (CODEX_IDLE_FOOTER_RX); any other engine's footer makes this false.
+ *  - The composer is the current framed input box (the pair of separators the
+ *    footer sits under, or the last two when a parked draft hides the hint)
+ *    and its first non-blank inner row must start with the Codex `›` prompt,
+ *    never the Claude `❯`.
+ *  - Walking up from the composer's top separator over blank padding, at most
+ *    three `└`-led detail rows are skipped; the next row up must be a status.
+ *    A fourth adjacent detail row means an unclassified status block, which
+ *    is busy. Ordinary output between the status and the composer breaks
+ *    adjacency.
+ *  - Matching and positioning read ANSI-stripped lines.
+ */
+function codexStatusAboveComposer(pane: string): boolean {
+  const lines = pane.split('\n').map(stripAllAnsi)
+  const footerIdx = idleFooterIndex(lines)
+  let topSep = -1
+  let bottomSep = -1
+  if (footerIdx >= 0) {
+    if (!CODEX_IDLE_FOOTER_RX.test(lines[footerIdx])) return false
+    for (let i = footerIdx - 1; i >= 0; i--) {
+      if (BOX_SEP_RX.test(lines[i])) { bottomSep = i; break }
+    }
+    if (bottomSep <= 0) return false
+    for (let i = bottomSep - 1; i >= 0; i--) {
+      if (BOX_SEP_RX.test(lines[i])) { topSep = i; break }
+    }
+    if (topSep < 0) return false
+  } else {
+    const seps: number[] = []
+    for (let i = 0; i < lines.length; i++) if (BOX_SEP_RX.test(lines[i])) seps.push(i)
+    if (seps.length < 2) return false
+    topSep = seps[seps.length - 2]
+    bottomSep = seps[seps.length - 1]
+  }
+  const firstInner = lines.slice(topSep + 1, bottomSep).find(l => l.trim() !== '')
+  if (firstInner == null || !/^[ \t]*›/.test(firstInner)) return false
+
+  // Walking UP from the composer, a wrapped continuation row (four-space
+  // indent) is met before the `└` row that heads it, so the rows are collected
+  // bottom-up and judged once the block ends: a continuation counts only
+  // inside a block whose TOPMOST row is a `└` row. Every physical nonblank row
+  // counts, continuations included. The inspection is BOUNDED: at most three
+  // candidate rows are collected and a fourth candidate is only the overflow
+  // check -- at overflow this returns busy immediately, even when the marker
+  // that heads a pending continuation may sit above the bound, rather than
+  // scanning the whole preceding indented output block for it. A four-space
+  // row with no `└` row above it inside the block is ordinary output and
+  // breaks adjacency. A row is tested as a status row BEFORE its leading
+  // terminal padding can make it look like a continuation.
+  const block: boolean[] = [] // true = `└`-led row, bottom-up order
+  let i = topSep - 1
+  let candidate = 0
+  while (i >= 0) {
+    const row = lines[i]
+    if (row.trim() === '') { i--; continue }
+    if (isCodexStatusRow(row)) break
+    const head = CODEX_DETAIL_HEAD_RX.test(row)
+    const continuation = !head && CODEX_DETAIL_CONTINUATION_RX.test(row)
+    // A row that is not detail-shaped at all is ordinary output: it breaks
+    // adjacency and is never counted as a candidate or as overflow.
+    if (!head && !continuation) break
+    candidate++
+    // The detail budget is spent and another detail-shaped row is still
+    // adjacent: an unclassified status block. Never idle.
+    if (candidate > 3) return true
+    block.push(head)
+    i--
+  }
+  const details = block.length
+  // A four-space row with no `└` row above it inside the block is ordinary
+  // output and breaks adjacency.
+  if (details > 0 && !block[block.length - 1]) return false
+  if (i < 0) return false
+  return isCodexStatusRow(lines[i])
+}
+
 const BUSY_ESC_TO_INTERRUPT_RX = /\besc to interrupt\b/
 const LIVE_FOOTER_REGION_LINES = 5
 
@@ -375,6 +626,13 @@ export function pastePlaceholderLocation(pane: string | null): PastePlaceholderW
   return PENDING_PASTE_RX.test(region.text) ? region.where : null
 }
 
+// The live input box's text (between its two separators), or null when the separators are not on screen.
+export function inputBoxText(pane: string | null): string | null {
+  if (!pane) return null
+  const region = pastePlaceholderRegion(pane)
+  return region.where === 'box' ? region.text : null
+}
+
 // A placeholder pane is identified by the `[Pasted text #N]` stub IN THE LIVE
 // INPUT BOX. The accompanying `paste again to expand` footer hint is
 // deliberately NOT used: it is version-dependent (the current build keeps the
@@ -451,9 +709,21 @@ const QUEUED_MESSAGES_HINT_RX = /Press up to edit queued messages/
 // Pure: a string transform, unit-testable against captured `-e` fixtures.
 // `38`/`48` extended-colour params (`38;5;N`, `38;2;R;G;B`) are consumed as a
 // unit so a colour INDEX of 2 is never mistaken for the dim attribute.
+//
+// Cursor-over-ghost: when the box is empty the terminal cursor sits on the
+// FIRST letter of the dim hint, and Claude Code paints that one cell in
+// REVERSE video at normal intensity (`ESC[7mR ESC[0;2mesend…`). Left alone,
+// that single letter survives the dim filter and reads as a parked input "R"
+// (2026-12-07: the janitor "rescued" and cleared a phantom `R` from
+// marveen-channels after an API-error "Resend your message…" hint). So a
+// reverse-video cell is held back and DROPPED when the next visible character
+// is dim (the cursor is sitting on a ghost); otherwise it is emitted as-is,
+// so a cursor over real typed text is never lost.
 export function stripGhostSuggestion(coloredPane: string): string {
   let out = ''
   let dim = false
+  let reverse = false
+  let heldCursor: string | null = null
   let i = 0
   const n = coloredPane.length
   while (i < n) {
@@ -475,16 +745,28 @@ export function stripGhostSuggestion(coloredPane: string): string {
             continue
           }
           if (c === '2') dim = true
-          else if (c === '0' || c === '22' || c === '') dim = false
+          else if (c === '22') dim = false
+          else if (c === '7') reverse = true
+          else if (c === '27') reverse = false
+          else if (c === '0' || c === '') { dim = false; reverse = false }
           k++
         }
       }
       i = j < n ? j + 1 : n // skip the whole escape sequence
       continue
     }
-    if (!dim) out += ch
+    if (heldCursor !== null) {
+      // Next visible char decides: dim => the held cell was the cursor on a ghost.
+      if (!(dim && ch !== '\n')) out += heldCursor
+      heldCursor = null
+    }
+    if (!dim) {
+      if (reverse && ch !== '\n' && ch.trim() !== '') heldCursor = ch
+      else out += ch
+    }
     i++
   }
+  if (heldCursor !== null) out += heldCursor
   return out
 }
 
@@ -568,7 +850,10 @@ export function stripSessionTitleBanner(coloredPane: string): string {
 // cannot push a running turn back out of the live windows. COUNTING is stricter:
 // detectBackgroundAgents reports only when every row is a measured `◯` row, and
 // says nothing (null) otherwise.
-const BG_AGENT_MAIN_RX = /^\s+⏺ main\s*$/
+// PANEGLYPH1115: the header's bullet is Claude Code's platform bullet, `macos ? "⏺" : "●"` (U+23FA / U+25CF; read
+// from the 2.1.325 binary, the same switch already in 2.1.169), so a Linux host draws `  ● main`. Exactly these two,
+// no wider class: the rows keep their own strict `◯` check.
+const BG_AGENT_MAIN_RX = /^\s+[⏺●] main\s*$/
 const BG_AGENT_ROW_RX = /^\s+◯ \S/
 // The footer's lead: the mode words + `on`, then the shift+tab hint and/or the
 // first `·` segment; or the no-mode `? for shortcuts` footer.
@@ -679,13 +964,10 @@ const ERROR_BLOCK_LINES = 4
 export function detectsThinkingBlockError(pane: string): boolean {
   if (!pane) return false
   const lines = pane.split('\n')
-  // Find the footer from the bottom: the live footer is the last line of
-  // the pane, so a footer-looking line quoted in scrollback must not win.
-  let footerIdx = -1
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (IDLE_FOOTER_RX.test(lines[i])) { footerIdx = i; break }
-  }
-  if (footerIdx < 0) footerIdx = idleFooterIndex(lines)
+  // The live footer, found where the UI draws it (idleFooterIndex): a
+  // footer-looking line quoted in scrollback, or in the error text itself,
+  // must not win.
+  const footerIdx = idleFooterIndex(lines)
   if (footerIdx < 0) return false
   const start = Math.max(0, footerIdx - ERROR_LIVE_TAIL_LINES)
   const tail = lines.slice(start, footerIdx)
@@ -726,8 +1008,14 @@ export function detectsThinkingBlockError(pane: string): boolean {
 //       quotes "Esc to cancel" does not trigger it.
 // `esc to interrupt` (the busy footer) is deliberately excluded from
 // MENU_ESC_RX, and guard (a) rejects it anyway.
-const MENU_NAV_RX = /(?:↑\/↓|↑↓)\s+to\s+(?:navigate|select|choose)/
-const MENU_ESC_RX = /\besc to (?:cancel|exit|close|go back|quit)\b/i
+// #2989: the "We recommend compacting earlier" modal that Claude Code puts up
+// after a turn words its footer without "to":
+//   "↑/↓ choose · ←/→ change size · enter confirm · esc not now".
+// Unrecognised, it sat on the main session until the stuck-tool-call watcher
+// respawned it. "to" is optional now, and "not now" is the decline that
+// dialog's own footer puts on Escape.
+const MENU_NAV_RX = /(?:↑\/↓|↑↓)\s+(?:to\s+)?(?:navigate|select|choose)/
+const MENU_ESC_RX = /\besc(?:\s+to)?\s+(?:cancel|exit|close|go back|quit|not now)\b/i
 const MENU_FOOTER_REGION_LINES = 8
 
 /**
@@ -1293,7 +1581,10 @@ export function detectsHeldPeerMessage(pane: string): boolean {
   }
   const footerRegion = liveTailRegion(lines, LIVE_FOOTER_REGION_LINES)
   if (BUSY_ESC_TO_INTERRUPT_RX.test(footerRegion)) return false
-  if (IDLE_FOOTER_RX.test(pane)) return false
+  // PANEFOOTERQUOTE1114: only the LIVE footer vetoes. The footer words quoted
+  // anywhere on the pane used to veto too, so a held message whose text (or the
+  // scrollback above it) carried them was never reported.
+  if (hasIdleFooter(lines)) return false
   return HELD_PEER_MESSAGE_RX.test(pane)
 }
 
@@ -1349,7 +1640,12 @@ export function detectsModelConsentDialog(pane: string): boolean {
 // cheaper failure. Gating on the footer's "N feedback draft" counter would
 // prune it, but that string TRUNCATES on a narrow pane, and a false negative
 // here costs a 10-minute silent stall.
-const FEEDBACK_DRAFT_OPTIONS_RX = /^[^\S\n]*│.*?\d+ to review\b.*?\d+ to send\b.*?\d+ to dismiss\b/
+// While the prompt holds text the card swaps its option line for "clear text
+// to review, send, or dismiss" (measured 2026-11-04, Claude Code 2.1.318, both
+// layouts); the binary also carries "clear text to open review or (to)
+// dismiss". Without that form a card over a clipped box with a lone leftover
+// "0" read as no card at all: no keystroke, no hold, no page.
+const FEEDBACK_DRAFT_OPTIONS_RX = /^[^\S\n]*│.*?(?:\d+ to review\b.*?\d+ to send\b.*?\d+ to dismiss\b|\bclear text to (?:open )?review\b.*?\bdismiss\b)/
 const PROMPT_MARKER_RX = /^[^\S\n]*❯/
 
 export function detectsFeedbackDraftModal(pane: string): boolean {
@@ -1395,39 +1691,104 @@ export function detectsFeedbackOptOutPrompt(pane: string): boolean {
 
 export type FeedbackDismissPlan =
   | { act: 'none' }
-  | { act: 'keys'; keys: Array<'C-u' | 'Down'> }
+  | { act: 'keys'; keys: Array<'C-u' | '0'> }
   | { act: 'hold'; reason: 'input-occupied' | 'input-unreadable' }
+  | { act: 'wait'; ms: number }
+
+// The card ignores a digit typed within this long of its appearing (shipped CLI).
+export const FEEDBACK_CARD_INPUT_IGNORE_MS = 600
 
 /**
- * What the dismisser may type at a feedback-draft modal. NEVER A DIGIT. The card
- * does not read a keypress: it watches the prompt INPUT VALUE and fires only when
- * the input changes to exactly one digit, after a 400 ms debounce, ignoring a digit
- * typed within 600 ms of the card appearing (measured in the shipped CLI). A digit
- * that did not fire stays in the input, the next attempt makes it two digits, and a
- * longer input never fires again, so every later attempt only appends (an agent
- * sat not-ready behind a growing `❯ 0000`). And "2" sends the draft. The measured
- * manual recipe is C-u, then Down: Down moves focus to the footer, which stops the
- * band above the prompt from rendering.
- * C-u clears only what is provably a digit-typing dismisser's leftover -- an empty
- * or all-digit input -- and NEVER on the main session, whose box may hold an
- * operator's reply; there even digits may be a numbered answer, so only an empty
- * prompt gets its Down. Anything else gets no keystroke.
+ * What the dismisser may type at a feedback-draft modal: a single "0" into an
+ * EMPTY prompt, after C-u only where the input is provably a dismisser's
+ * leftover. The card does not read a keypress: it watches the prompt INPUT VALUE
+ * and fires only when the input changes to exactly one digit, after a 400 ms
+ * debounce, ignoring a digit typed within 600 ms of the card appearing (measured
+ * in the shipped CLI). A digit that did not fire stays in the input, and a longer
+ * input never fires again (an agent once sat not-ready behind a growing `❯ 0000`),
+ * so the "0" goes only into an empty input, where it makes the input exactly one
+ * digit; a "0" that did not fire reads as typed text on the next attempt and holds
+ * (and escalates) instead of appending. "2" would send the draft.
+ * Down does NOT close the card: measured 2026-11-02 (2.1.312) with the card
+ * clipping the box, and 2026-11-04 (2.1.318) in both layouts, the card stayed up
+ * unchanged, while "0" closed it and the opt-out question followed. The earlier
+ * recipe (C-u, then Down) left an unclipped card up on every attempt.
+ * C-u clears only an all-digit input, and NEVER on the main session, whose box may
+ * hold an operator's reply; there even digits may be a numbered answer. Anything
+ * else gets no keystroke. A clipped box (inputBoxClippedBelowCard) is never
+ * cleared either: rows below the capture are unseen.
  * Two captures: `pane`, the plain one the detector reads (the card's own text
  * may be dim, which a ghost-stripped capture would drop), and `inputView`, the
  * ghost-stripped one the input box is read from (otherwise an empty prompt
  * showing an autosuggest reads as occupied and the card stays up).
+ * `cardSeenForMs`: how long ago the caller first saw this card (null: just now).
+ * A "0" typed inside the card's 600 ms ignore window stays in the input. On a
+ * sub-agent the next attempt clears it with C-u, and in a clipped box it holds
+ * and pages with the lone-0 hint; an unclipped main box gets neither (no C-u,
+ * and its footer hands the leftover to the parked-input path). So there the
+ * "0" waits until the card was seen at least FEEDBACK_CARD_INPUT_IGNORE_MS ago.
  */
-export function feedbackDraftDismissPlan(pane: string, inputView: string | null, isMainSession: boolean): FeedbackDismissPlan {
+export function feedbackDraftDismissPlan(
+  pane: string,
+  inputView: string | null,
+  isMainSession: boolean,
+  cardSeenForMs: number | null = null,
+): FeedbackDismissPlan {
   if (!detectsFeedbackDraftModal(pane)) return { act: 'none' }
-  const box = inputView == null ? null : liveInputBox(inputView)
-  if (box == null) return { act: 'hold', reason: 'input-unreadable' }
-  // Only a column-0 ❯ at the top of the box (blank rows allowed) is UI; an
-  // indented ❯ is typed text. Row edges only: a wrapped leftover still joins,
-  // a typed "2 2" does not.
-  const typed = box.replace(/^(?:[^\S\n]*\n)*❯/, '').split('\n').map((row) => row.trim()).join('')
-  if (typed === '') return { act: 'keys', keys: isMainSession ? ['Down'] : ['C-u', 'Down'] }
-  if (!isMainSession && /^\d+$/.test(typed)) return { act: 'keys', keys: ['C-u', 'Down'] }
+  if (inputView == null) return { act: 'hold', reason: 'input-unreadable' }
+  const box = liveInputBox(inputView)
+  if (box == null) {
+    // Rows below the capture are unseen, so the clipped box is never cleared,
+    // and only an empty one gets its "0".
+    const clipped = inputBoxClippedBelowCard(pane, inputView)
+    if (clipped == null) return { act: 'hold', reason: 'input-unreadable' }
+    return typedInBox(clipped) === '' ? { act: 'keys', keys: ['0'] } : { act: 'hold', reason: 'input-occupied' }
+  }
+  const typed = typedInBox(box)
+  if (typed === '') {
+    const seen = cardSeenForMs ?? 0
+    if (isMainSession && seen < FEEDBACK_CARD_INPUT_IGNORE_MS) return { act: 'wait', ms: FEEDBACK_CARD_INPUT_IGNORE_MS - seen }
+    return { act: 'keys', keys: ['0'] }
+  }
+  if (!isMainSession && /^\d+$/.test(typed)) return { act: 'keys', keys: ['C-u', '0'] }
   return { act: 'hold', reason: 'input-occupied' }
+}
+
+// Only a column-0 ❯ at the top of the box (blank rows allowed) is UI; an
+// indented ❯ is typed text. Row edges only: a wrapped leftover still joins,
+// a typed "2 2" does not.
+function typedInBox(box: string): string {
+  return box.replace(/^(?:[^\S\n]*\n)*❯/, '').split('\n').map((row) => row.trim()).join('')
+}
+
+// The card can make the frame taller than the pane. Measured 2026-11-02 on two
+// 24x80 panes (the main session and a sub-agent, Claude Code 2.1.312): the
+// capture ENDS at the prompt row, the box's bottom rule and the idle footer are
+// cut off, so liveInputBox finds no footer and a single rule and reads null.
+// The main session sat behind that 'input-unreadable' hold for 3.5 hours.
+// Read the box from the last rule below the card's option line to the end of
+// the capture, and only when nothing but the box follows that rule. `pane` and
+// `inputView` are two captures of the same frame (the ghost strip removes
+// characters, never rows); a row-count mismatch means the frame moved between
+// them and reads null.
+function inputBoxClippedBelowCard(pane: string, inputView: string): string | null {
+  const plain = pane.split('\n')
+  const view = inputView.split('\n')
+  if (plain.length !== view.length) return null
+  let optionsAt = -1
+  for (let i = plain.length - 1; i >= 0; i--) {
+    if (FEEDBACK_DRAFT_OPTIONS_RX.test(plain[i])) { optionsAt = i; break }
+  }
+  if (optionsAt < 0) return null
+  let rule = -1
+  for (let i = view.length - 1; i > optionsAt; i--) {
+    if (BOX_SEP_RX.test(view[i])) { rule = i; break }
+  }
+  if (rule < 0) return null
+  const inner = view.slice(rule + 1)
+  const firstNonEmpty = inner.find((row) => row.trim().length > 0)
+  if (firstNonEmpty == null || !firstNonEmpty.startsWith('❯')) return null
+  return inner.join('\n')
 }
 
 export interface DetectPaneStateOptions {
@@ -1469,11 +1830,26 @@ export interface DetectPaneStateOptions {
 // Code renders when no mode is switched on -- i.e. it asks about everything.
 export function detectPermissionMode(pane: string): string | null {
   if (!pane || !pane.trim()) return null
-  const m = pane.match(
-    /((?:[A-Za-z][\w-]* ){1,3})on(?: \(shift\+tab to cycle\)| · [^\n]*?(?:ctrl\+t|↓ to manage|← for agents))/,
+  // PANEFOOTERQUOTE1114: read the mode from the LIVE footer line only. Matching
+  // the whole pane returned the mode of the first line that quoted a footer.
+  const lines = pane.split('\n')
+  const idx = idleFooterIndex(lines)
+  if (idx < 0) return null
+  const footer = lines[idx]
+  // PANEFOOTEROUTSIDE1114: measured on Claude Code 2.1.325 -- the manual footer
+  // is `⏸ manual mode on · ? for shortcuts` (its tail is the shortcuts hint, so
+  // it used to fall through to 'default'), and the apostrophe of `don't ask on`
+  // cut the phrase to 't ask'. Both now read as the words the footer shows.
+  const m = footer.match(
+    /((?:[A-Za-z][\w'-]* ){1,3})on(?: \(shift\+tab to cycle\)| · [^\n]*?(?:ctrl\+t|↓ to manage|← for agents|\? for shortcuts))/,
   )
   if (m) return m[1].trim()
-  return /\? for shortcuts/.test(pane) ? 'default' : null
+  // Tail-less footer (strict-profile agents, see IDLE_FOOTER_GLYPH_MODE_RX):
+  // the mode is still named, just without a trailing action area. Read from the
+  // live footer line only (PANEFOOTERQUOTE1114).
+  const g = footer.match(IDLE_FOOTER_GLYPH_MODE_RX)
+  if (g) return g[1].trim()
+  return /\? for shortcuts/.test(footer) ? 'default' : null
 }
 
 export function detectPaneState(
@@ -1499,6 +1875,8 @@ export function detectPaneState(
   // an 18-line blank tail appended, detectPaneState went busy -> idle, and the router
   // would have delivered into a live turn. #1205 fixed this shape for the prompt
   // probes; these two windows are the same shape in the function that routes.
+  if (codexStatusAboveComposer(pane)) return 'busy'
+
   const busyRegion = liveTailRegion(paneLines, BUSY_LIVE_REGION_LINES)
   for (const rx of BUSY_INDICATORS) {
     if (rx.test(busyRegion)) return 'busy'
@@ -1524,6 +1902,15 @@ export function detectPaneState(
   // defer rather than pile a second prompt on.
   if (detectsPastePlaceholder(pane)) return 'busy'
 
+  // The chevron prompt and context footer are also used by terminal agents
+  // without Claude's framed input box. Keep delivery independent of engine.
+  // The footer must be the last non-blank line of the pane.
+  const terminalPrompt = /(?:^|\n)›([^\n]*)\n(?:(?!›)[^\n]*\n){0,3}[^\n]*\d+% (?:context left|left)[^\n]*\s*$/.exec(pane)
+  if (terminalPrompt) {
+    if (terminalPrompt[1].trim()) return opts.mergeTypingAsBusy ? 'busy' : 'typing'
+    return 'idle'
+  }
+
   if (!hasIdleFooter(paneLines)) {
     // Footer-less fresh-session / welcome-screen: a PARKED \u276F input box still
     // means the agent has a delivered message waiting to submit. Classify it
@@ -1544,6 +1931,11 @@ export function detectPaneState(
   // don't pick up historical ❯ lines from scrollback.
   const lines = pane.split('\n')
   const footerIdx = idleFooterIndex(lines)
+  if (footerIdx >= 0 && CODEX_IDLE_FOOTER_RX.test(stripAllAnsi(lines[footerIdx]))) {
+    const draft = codexUnframedComposerDraft(lines, footerIdx)
+    if (draft === 'missing') return 'unknown'
+    if (draft === 'draft') return opts.mergeTypingAsBusy ? 'busy' : 'typing'
+  }
   if (footerIdx >= 0) {
     let bottomSep = -1
     for (let i = footerIdx - 1; i >= 0; i--) {
@@ -1613,6 +2005,30 @@ export function idleConsideringDimGhost(plain: string, dimStripped: string | nul
   return dimStripped != null && paneLooksIdle(dimStripped)
 }
 
+/**
+ * #3490: Codex 0.172 draws its empty composer without rules and paints the
+ * placeholder dim, so the plain capture reads it as typed text ('typing'). For
+ * the callers that classify a plain capture, this re-reads the pane through the
+ * dim-stripped view, but only when the plain read is 'typing' AND the Codex
+ * hint row is on screen: a Claude pane costs no extra capture. The re-read
+ * (`readDimStripped`, a tmux capture) that fails, throws or does not read idle
+ * keeps 'typing'; it never yields idle.
+ */
+export function paneStateConsideringCodexGhost(plain: string, readDimStripped: () => string | null): PaneState {
+  const state = detectPaneState(plain)
+  if (state !== 'typing') return state
+  const lines = plain.split('\n')
+  const footerIdx = idleFooterIndex(lines)
+  if (footerIdx < 0 || !CODEX_IDLE_FOOTER_RX.test(stripAllAnsi(lines[footerIdx]))) return state
+  let dimStripped: string | null
+  try {
+    dimStripped = readDimStripped()
+  } catch {
+    return state
+  }
+  return dimStripped != null && paneLooksIdle(dimStripped) ? 'idle' : state
+}
+
 // Locate the live Claude Code input box and return its inner content as
 // one string. Bounded strictly to the region between the two most
 // recent BOX_SEP_RX separators above the idle footer, so a parked input
@@ -1628,7 +2044,9 @@ export function idleConsideringDimGhost(plain: string, dimStripped: string | nul
 // Anchor on the LAST TWO box separators (/^\u2500{10,}/) and treat the span
 // between them as the input box ONLY when its first non-empty row starts with
 // the \u276F prompt -- otherwise a pair of scrollback rules would be mis-read.
-function liveInputBoxFooterless(lines: string[]): string | null {
+interface InputBoxBounds { topSep: number; bottomSep: number }
+
+function liveInputBoxBoundsFooterless(lines: string[]): InputBoxBounds | null {
   const seps: number[] = []
   for (let i = 0; i < lines.length; i++) {
     if (BOX_SEP_RX.test(lines[i])) seps.push(i)
@@ -1639,13 +2057,14 @@ function liveInputBoxFooterless(lines: string[]): string | null {
   const inner = lines.slice(topSep + 1, bottomSep)
   const firstNonEmpty = inner.find(l => l.trim().length > 0)
   if (firstNonEmpty == null || !/^\s*\u276F/.test(firstNonEmpty)) return null
-  return inner.join('\n')
+  return { topSep, bottomSep }
 }
 
-function liveInputBox(pane: string): string | null {
-  const lines = pane.split('\n')
+// The live input box as separator-line indices -- the one place the box is
+// located; liveInputBox() and paneTurnInFlight() both read it.
+function liveInputBoxBounds(lines: string[]): InputBoxBounds | null {
   const footerIdx = idleFooterIndex(lines)
-  if (footerIdx < 0) return liveInputBoxFooterless(lines)
+  if (footerIdx < 0) return liveInputBoxBoundsFooterless(lines)
   let bottomSep = -1
   for (let i = footerIdx - 1; i >= 0; i--) {
     if (BOX_SEP_RX.test(lines[i])) { bottomSep = i; break }
@@ -1656,7 +2075,13 @@ function liveInputBox(pane: string): string | null {
     if (BOX_SEP_RX.test(lines[i])) { topSep = i; break }
   }
   if (topSep < 0) return null
-  return lines.slice(topSep + 1, bottomSep).join('\n')
+  return { topSep, bottomSep }
+}
+
+function liveInputBox(pane: string): string | null {
+  const lines = pane.split('\n')
+  const box = liveInputBoxBounds(lines)
+  return box == null ? null : lines.slice(box.topSep + 1, box.bottomSep).join('\n')
 }
 
 // Marker strings from prompt-safety.ts preambles. We do NOT import them
@@ -1738,6 +2163,8 @@ export function shouldRetrySubmit(
   // Busy pane: the turn is mid-flight, no retry needed. Region-scoped (same
   // as detectPaneState) so a stale token-counter line does not suppress a
   // legitimate retry on an idle pane.
+  if (codexStatusAboveComposer(pane)) return false
+
   const retryBusyRegion = liveTailRegion(retryPaneLines, BUSY_LIVE_REGION_LINES)
   for (const rx of BUSY_INDICATORS) {
     if (rx.test(retryBusyRegion)) return false
@@ -1990,6 +2417,41 @@ export function stuckInputSignature(pane: string): string | null {
   return sig.length > 0 ? sig : null
 }
 
+// Is a turn in flight on this pane, judged with the input box's HEIGHT taken
+// out of the measurement?
+//
+// detectPaneState() looks for the live spinner / token counter in a window
+// counted from the BOTTOM of the pane (BUSY_LIVE_REGION_LINES). The spinner
+// renders just ABOVE the input box, so every row the box grows pushes it one
+// line further up -- and a parked multi-row message pushes it out of the
+// window. The pane then reads 'typing' while the agent is working. Measured
+// 2026-09-11 on agent-cortex-router: the turn counter 13 lines from the
+// bottom, the pane classified 'typing' (parked inter-agent notices there
+// render 6-7 box rows).
+//
+// This scans the same window, for the same indicators, on a copy of the pane
+// with the input box collapsed to its first row -- exactly what
+// detectPaneState would see if the parked text were one line long. It widens
+// nothing a one-row box does not already have: a stale counter scrolled above
+// real output stays outside, as before.
+//
+// Deliberately NOT folded into detectPaneState: that verdict routes delivery
+// and scheduling for every agent. This answers the stuck-input watchers' own
+// question -- is the parked text waiting out a live turn? -- and gates only
+// their recovery and their alerts.
+export function paneTurnInFlight(pane: string): boolean {
+  if (!pane || !pane.trim()) return false
+  if (detectPaneState(pane) === 'busy') return true
+  const lines = pane.split('\n')
+  const box = liveInputBoxBounds(lines)
+  // One row (or none) inside the box: nothing to collapse, and detectPaneState
+  // already saw exactly this geometry.
+  if (box == null || box.bottomSep - box.topSep <= 2) return false
+  const collapsed = [...lines.slice(0, box.topSep + 2), ...lines.slice(box.bottomSep)]
+  const busyRegion = liveTailRegion(collapsed, BUSY_LIVE_REGION_LINES)
+  return BUSY_INDICATORS.some(rx => rx.test(busyRegion))
+}
+
 // A stable signature of a PARKED `[Pasted text #N]` placeholder sitting in the
 // live input box that the trailing Enter never submitted, or null when there is
 // no such stuck paste. The paste-placeholder sibling of stuckInputSignature().
@@ -2016,6 +2478,7 @@ export function stuckInputSignature(pane: string): string | null {
 // reply line or deep scrollback cannot trigger a false recovery.
 export function parkedPasteSignature(pane: string): string | null {
   if (!pane || !pane.trim()) return null
+  if (codexStatusAboveComposer(pane)) return null
   const lines = pane.split('\n')
   const busyRegion = lines.slice(-BUSY_LIVE_REGION_LINES).join('\n')
   for (const rx of BUSY_INDICATORS) {
@@ -2099,7 +2562,8 @@ const MACHINE_ORIGIN_PREFIXES = [
   /^SCHEDULED TASK NOTICE/,
   /^<scheduled-task[\s>]/,
   /^TEAM MEMBER NOTICE/,
-  /^\[Uzenet @/,
+  // `\\?`: the typed header carries a backslash before the at-sign (ENVATLEAK1114, pane-text.ts).
+  /^\[Uzenet \\?@/,
   /^<channel\s+source="plugin:/,
 ] as const
 
@@ -2383,12 +2847,15 @@ const NO_STUCK_INPUT: StuckInputState = {
  * @param prev        Previously persisted state for this session.
  * @param now         Current clock (ms).
  * @param thresholds  Confirm / dedup / maxAttempts knobs.
+ * @param opts        turnInFlight: the parked text is waiting out a live turn
+ *                    (paneTurnInFlight) -- hold without spending an attempt.
  */
 export function decideStuckInputRecovery(
   parkedSig: string | null,
   prev: StuckInputState,
   now: number,
   thresholds: StuckInputThresholds,
+  opts: { turnInFlight?: boolean } = {},
 ): StuckInputDecision {
   // Nothing parked: end any active spell.
   if (parkedSig === null) {
@@ -2403,6 +2870,14 @@ export function decideStuckInputRecovery(
   // now would drive the deltas negative and stall. Restart the spell.
   if (now < prev.firstSeenAt || (prev.lastRecoverAt !== null && now < prev.lastRecoverAt)) {
     return { recover: false, next: { parkedSig, firstSeenAt: now, lastRecoverAt: null, attempts: 0 } }
+  }
+  // Parked behind a live turn (paneTurnInFlight): the text is waiting for the
+  // turn to end, not wedged. Hold the spell exactly as it is -- no keystroke
+  // into a working pane, and no attempt spent, so the retry budget (and the
+  // give-up alerts that read it) counts real recovery moves only. firstSeenAt
+  // is kept, so how long the text has waited stays measurable.
+  if (opts.turnInFlight) {
+    return { recover: false, next: { ...prev } }
   }
   // Retry budget spent: hold without acting.
   if (prev.attempts >= thresholds.maxAttempts) {

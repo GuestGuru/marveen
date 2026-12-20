@@ -20,8 +20,9 @@ passes LOUDLY.
 
 Also carries a regression pass over the checks this task must NOT touch:
 accents, em dash, double-hyphen, mixed-script (homoglyph). Drives the hook as
-a subprocess against an isolated OUTGOING_COPY_GATE_RULES file so the real
-store/outgoing-copy-gate-rules.json is never touched. Run:
+a subprocess from a tmp install per rules file (copy_gate_install.py), so the
+real store/outgoing-copy-gate-rules.json is never touched; since ENVRELAXGATE1104
+no environment variable picks the rules file. Run:
   python3 scripts/__tests__/outgoing-copy-gate.test.py
 Exit 0 = all pass; non-zero = a failure (message on stderr).
 """
@@ -33,6 +34,9 @@ import subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOOK = os.path.join(os.path.dirname(HERE), "hooks", "outgoing-copy-gate.py")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from copy_gate_install import copy_gate_install, bare_install  # noqa: E402
+_BARE_PARENT = tempfile.mkdtemp(prefix="copy-gate-bare-")
 
 # A tobbi eset a hookot SUBPROCESSKENT futtatja (az a valodi kontraktus). A
 # GATEUILABEL910 esetei viszont egyetlen fuggveny viselkedeset merik, es ott a
@@ -61,12 +65,9 @@ def write_rules(path, data):
 def run_hook(payload, rules_file=None, cwd=None, extra_env=None):
     env = dict(os.environ)
     env.update(extra_env or {})
-    if rules_file is not None:
-        env["OUTGOING_COPY_GATE_RULES"] = rules_file
-    else:
-        env.pop("OUTGOING_COPY_GATE_RULES", None)
+    hook = copy_gate_install(rules_file)[0] if rules_file is not None else bare_install(_BARE_PARENT)[0]
     p = subprocess.run(
-        [sys.executable, HOOK],
+        [sys.executable, hook],
         input=json.dumps(payload),
         capture_output=True, text=True, env=env, timeout=20, cwd=cwd,
     )
@@ -97,6 +98,22 @@ def check_true(name, cond, detail=""):
         FAILS.append(name)
 
 
+def reaches_model(out, code):
+    """A pass-with-warning must carry the SAME text in additionalContext: a
+    systemMessage alone is shown on the terminal and never reaches the agent.
+    It must also stay a PASS: exit 0, and hookSpecificOutput holds exactly
+    these two keys, so a permissionDecision ("deny"/"ask") slipped into the
+    warning helper fails here instead of passing because the text matches."""
+    try:
+        j = json.loads(out.strip().splitlines()[-1])
+    except Exception:
+        return False
+    hso = j.get("hookSpecificOutput") or {}
+    return (code == 0
+            and bool(j.get("systemMessage"))
+            and hso == {"hookEventName": "PreToolUse", "additionalContext": j["systemMessage"]})
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="copygate-") as tmp:
 
@@ -108,10 +125,14 @@ def main():
         check("missing file: email fail-OPEN (exit 0)", code, 0)
         check_true("missing file: the pass is LOUD (systemMessage names the absent check)",
                    "systemMessage" in out and "HIANYZIK" in out, out)
+        check_true("missing file: the email warning reaches the agent (additionalContext)",
+                   reaches_model(out, code), out)
 
         code, out, err = run_hook(telegram_payload(CLEAN_HU_OK), rules_file=missing)
         check("missing file: telegram fail-open (exit 0)", code, 0)
         check_true("missing file: telegram warns via systemMessage", "NEV-SZABALY" in out, out)
+        check_true("missing file: the telegram warning reaches the agent (additionalContext)",
+                   reaches_model(out, code), out)
 
         # --- 2. CORRUPT file (unparseable JSON) -----------------------------
         corrupt = rules_path(tmp, "corrupt.json")
@@ -176,6 +197,14 @@ def main():
         code, out, err = run_hook(telegram_payload(bad_body), rules_file=active)
         check("active rule, bad name present: telegram blocks (exit 2)", code, 2)
 
+        # ENVRELAXGATE1104: a rules file named in the environment is not read.
+        sanctioned_empty = rules_path(tmp, "env-empty.json")
+        write_rules(sanctioned_empty, {"no_name_rule": True, "no_name_rule_reason": "teszt: env-bol adott ures szabaly"})
+        code, out, err = run_hook(email_payload(bad_body), rules_file=active,
+                                  extra_env={"OUTGOING_COPY_GATE_RULES": sanctioned_empty})
+        check("ENVRELAXGATE1104: an environment rules path does not replace the install's rules (exit 2)", code, 2)
+        check_true("ENVRELAXGATE1104: the install's name rule still fires", "HELYTELEN NEV" in err, err)
+
         # --- 5. Regression: checks this task must not touch -----------------
         # 5a. em dash
         code, out, err = run_hook(email_payload(CLEAN_HU_OK + " — mégis."), rules_file=active)
@@ -231,6 +260,55 @@ def main():
         check("manage_email search is not audited (exit 0)", code, 0)
         code, out, err = run_hook(manage_payload("forward", message_id="x"), rules_file=active)
         check("manage_email bare forward passes (exit 0)", code, 0)
+
+        # --- 6b. EMAILMESSAGESMUX1108: the `email` server's `messages` tool ---
+        # A second multiplexer, whose operation key is `action` and whose send
+        # op is `new`. Measured on the live install 2026-11-08: a real letter
+        # went out through it with NO copy audit, because the tool was in no
+        # matcher list and the classifier did not know the name.
+        def messages_payload(action, **kw):
+            return {"tool_name": "mcp__email__messages",
+                    "tool_input": {"action": action, "account": "x@y.hu", **kw}}
+
+        code, out, err = run_hook(messages_payload("new", to="a@b.hu", subject="Targy",
+                                                   body=CLEAN_HU_OK + " — mégis."), rules_file=active)
+        check("email__messages action=new with em dash blocks (exit 2)", code, 2)
+        code, out, err = run_hook(messages_payload("new", to="a@b.hu", subject="Targy",
+                                                   body=CLEAN_HU_OK), rules_file=active)
+        check("email__messages action=new clean passes (exit 0)", code, 0)
+        code, out, err = run_hook(messages_payload("reply", uid=1, body=CLEAN_HU_OK + " — mégis."),
+                                  rules_file=active)
+        check("email__messages action=reply with em dash blocks (exit 2)", code, 2)
+        code, out, err = run_hook(messages_payload("search", query="— rossz — szoveg"), rules_file=active)
+        check("email__messages action=search is not audited (exit 0)", code, 0)
+        code, out, err = run_hook(messages_payload("read", uid=1), rules_file=active)
+        check("email__messages action=read is not audited (exit 0)", code, 0)
+        # EMAILMUXFOLLOWUP1111 (Dani's #2635 review, Samu 75811): on the #2635 head
+        # each of these exited 0 with an em dash in the body.
+        bad = CLEAN_HU_OK + " — mégis."
+        code, out, err = run_hook({"tool_name": "mcp__email__messages", "tool_input": {
+            "operation": "search", "action": "new", "to": "a@b.hu", "subject": "T", "body": bad}},
+            rules_file=active)
+        check("email__messages decoy operation=search + action=new is audited (exit 2)", code, 2)
+        code, out, err = run_hook({"tool_name": "mcp__email__messages", "tool_input": {
+            "action": "read", "operation": "reply", "uid": 1, "body": bad}}, rules_file=active)
+        check("email__messages action=read + operation=reply is audited (exit 2)", code, 2)
+        for action in ("reply_all", "reply-all", "compose", "send_draft"):
+            code, out, err = run_hook(messages_payload(action, to="a@b.hu", subject="T", body=bad),
+                                      rules_file=active)
+            check(f"email__messages action={action} is audited (allow list, exit 2)", code, 2)
+        code, out, err = run_hook(manage_payload("reply_all", body=bad), rules_file=active)
+        check("manage_email reply_all is audited (exit 2)", code, 2)
+        code, out, err = run_hook(manage_payload("Reply-All", body=bad), rules_file=active)
+        check("manage_email Reply-All is audited after normalisation (exit 2)", code, 2)
+        code, out, err = run_hook({"tool_name": "mcp__google-workspace__manage_email", "tool_input": {
+            "operation": "search", "action": "send", "body": bad}}, rules_file=active)
+        check("manage_email decoy operation=search + action=send is audited (exit 2)", code, 2)
+        # Control: a CHAT server's messages tool is not a mail tool here either.
+        code, out, err = run_hook({"tool_name": "mcp__slack__messages",
+                                   "tool_input": {"action": "new", "text": "— rossz —"}},
+                                  rules_file=active)
+        check("a chat server's messages tool is not audited as mail (exit 0)", code, 0)
 
         # GATECOPY827: a code block without format=markdownv2 has no copy
         # button on the phone -- machine gate, not memory.
@@ -354,6 +432,57 @@ def main():
                         "tool_input": {"text": CLEAN_HU_OK + " Üdvözlettel, Teszt Elek"}}
         code, out, err = run_hook(discord_name, rules_file=active)
         check("discord reply with a bad name blocks (exit 2)", code, 2)
+
+        # --- the Slack reply path is audited too -----------------------------
+        # Same audit as Discord: Slack mrkdwn has no MarkdownV2 escaping (a
+        # backslash is a literal the author typed), and the Telegram-only
+        # code-block rule must not fire. Before the slack branch existed in the
+        # dispatch, slack_bad below exited 0 (nothing audited).
+        slack_bad = {"tool_name": "mcp__plugin_slack-channel_slack__reply",
+                     "tool_input": {"chat_id": "D0TEST", "text": CLEAN_HU_OK + " — mégis."}}
+        code, out, err = run_hook(slack_bad, rules_file=active)
+        check("slack reply with em dash blocks (exit 2)", code, 2)
+        check_true("slack block names the SLACK channel, not Telegram",
+                   "(Slack)" in err and "(Telegram)" not in err, err)
+
+        slack_ok = {"tool_name": "mcp__plugin_slack-channel_slack__reply",
+                    "tool_input": {"chat_id": "D0TEST", "text": CLEAN_HU_OK}}
+        code, out, err = run_hook(slack_ok, rules_file=active)
+        check("slack reply clean passes (exit 0)", code, 0)
+
+        slack_edit = {"tool_name": "mcp__plugin_slack-channel_slack__edit_message",
+                      "tool_input": {"chat_id": "D0TEST", "message_id": "1", "text": CLEAN_HU_OK + " — mégis."}}
+        code, out, err = run_hook(slack_edit, rules_file=active)
+        check("slack edit_message with em dash blocks (exit 2)", code, 2)
+
+        slack_fence = {"tool_name": "mcp__plugin_slack-channel_slack__reply",
+                       "tool_input": {"chat_id": "D0TEST", "text": fenced}}
+        code, out, err = run_hook(slack_fence, rules_file=active)
+        check("slack codeblock without markdownv2 passes (exit 0)", code, 0)
+
+        slack_name = {"tool_name": "mcp__plugin_slack-channel_slack__reply",
+                      "tool_input": {"chat_id": "D0TEST", "text": CLEAN_HU_OK + " Üdvözlettel, Teszt Elek"}}
+        code, out, err = run_hook(slack_name, rules_file=active)
+        check("slack reply with a bad name blocks (exit 2)", code, 2)
+
+        # Control: a Slack READ tool is not a send path; the same text passes.
+        slack_read = {"tool_name": "mcp__plugin_slack-channel_slack__fetch_messages",
+                      "tool_input": {"channel": "D0TEST", "text": CLEAN_HU_OK + " — mégis."}}
+        code, out, err = run_hook(slack_read, rules_file=active)
+        check("slack fetch_messages is not audited (exit 0)", code, 0)
+
+        # Slack has no MarkdownV2: a backslash is a literal the author typed, so
+        # 'a \-\- b' reaches the reader as written and is not a prose dash. The
+        # Telegram reply with the same text is the control: there the escapes are
+        # undone, the text becomes ' -- ', and the double-hyphen rule blocks it.
+        # With unescape_mdv2=True on the Slack branch, the first check goes red.
+        backslash = CLEAN_HU_OK + " a \\-\\- b"
+        slack_bs = {"tool_name": "mcp__plugin_slack-channel_slack__reply",
+                    "tool_input": {"chat_id": "D0TEST", "text": backslash}}
+        code, out, err = run_hook(slack_bs, rules_file=active)
+        check("slack keeps a backslash literal: 'a \\-\\- b' passes (exit 0)", code, 0)
+        code, out, err = run_hook(telegram_payload(backslash), rules_file=active)
+        check("control: telegram unescapes 'a \\-\\- b' to ' -- ' and blocks (exit 2)", code, 2)
 
         # --- COPYGATEENT914: HTML-ENTITAS NEM KERULHETI MEG A GONDOLATJEL-TILTAST ---
         # Marveen merese 2026-09-14, egy VALODI vevo-levelen: a hook a TAGEKET

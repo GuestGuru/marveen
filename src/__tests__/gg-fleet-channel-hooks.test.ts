@@ -46,10 +46,14 @@ describe('fleetChannelHooks', () => {
     // A tidier single matcher would be wrong: a curl in Bash that posts a message
     // bypasses every tool-level guard, so Bash needs its own entry alongside the
     // e-mail tools and the channel reply tool.
-    const gated = (hooks.PreToolUse as Array<{ matcher?: string }>).map((e) => e.matcher)
-    expect(gated).toContain('Bash')
-    expect(gated).toContain('.*send_email.*')
-    expect(gated).toContain('mcp__plugin_telegram_telegram__reply')
+    // v1.56 merge: one anchored alternation instead of three entries (three same-script entries were folded onto
+    // one matcher by upstream's hook upgrades, see src/gg/fleet-channel-hooks.ts).
+    const gated = (hooks.PreToolUse as Array<{ matcher?: string; hooks?: Array<{ command?: string }> }>)
+      .filter((e) => (e.hooks ?? []).some((h) => String(h.command).includes('outgoing-copy-gate.py')))
+    expect(gated).toHaveLength(1)
+    const rx = new RegExp(gated[0].matcher!)
+    for (const tool of ['Bash', 'mcp__gmail__send_email', 'mcp__plugin_telegram_telegram__reply']) expect(rx.test(tool), tool).toBe(true)
+    for (const tool of ['BashOutput', 'Read', 'mcp__plugin_telegram_telegram__react']) expect(rx.test(tool), tool).toBe(false)
   })
 
   it('replays the conversation on a real restart, not on a compact', () => {
@@ -62,7 +66,9 @@ describe('fleetChannelHooks', () => {
   it('the notification hooks fail open; the promotion save guard fails closed', () => {
     for (const c of commands) {
       if (c.includes('brain-promotion-save-gate.py')) {
-        expect(c).toContain('|| exit 2;')
+        // v1.56 merge: the shared fail-closed gate form (pythonHookCommand): a crash or timeout blocks too.
+        expect(c).toContain('governance-kapu (fail-closed)')
+        expect(c).toContain('python3 -I -S')
         continue
       }
       expect(c.startsWith("bash -c '[ -f "), c).toBe(true)

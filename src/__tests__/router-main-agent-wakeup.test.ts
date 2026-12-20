@@ -21,6 +21,8 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 
+vi.mock('../web/delivery-progress-runtime.js', () => ({ scheduleDeliveryProgressCheck: vi.fn() }))
+
 const mockGetPendingMessages = vi.fn()
 const mockSendPromptToSession = vi.fn(async (..._a: unknown[]) => {})
 const mockMarkFailed = vi.fn((..._a: unknown[]) => true)
@@ -65,6 +67,7 @@ vi.mock('../web/agent-config.js', () => ({
 }))
 
 vi.mock('../web/agent-process.js', () => ({
+  withTmuxBatch: (fn: () => unknown) => fn(),
   agentSessionName: (name: string) => `agent-${name}`,
   // The channels pane is mid-turn -- the exact state of the incident.
   isSessionReadyForPrompt: vi.fn(async () => false),

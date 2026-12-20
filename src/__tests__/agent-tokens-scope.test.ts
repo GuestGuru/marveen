@@ -75,13 +75,13 @@ const { initDatabase, createAgentMessage, saveAgentMemory, getAgentMessage, getD
 const { MAIN_AGENT_ID, PROJECT_ROOT } = await import('../config.js')
 const { logger } = await import('../logger.js')
 const {
-  resolveAuth, gateRequest, isScheduleWrite, agentScopeDenial, AGENT_TOKEN_ALLOWLIST, isAgentVaultReadAllowed,
+  resolveAuth, gateRequest, isScheduleWrite, agentScopeDenial, AGENT_TOKEN_ALLOWLIST, isAgentVaultReadAllowed, agentIdentityViolation,
 } = await import('../web/auth-gate.js')
 const {
   ensureAgentToken, createAgentTokenResolver, dashboardTokenPathFor, matchAgentToken, helperTokenEnv,
   migrateAgentClaudeMdTokenRefs, revertAgentClaudeMdTokenRefs, syncAgentTokenOnStart, loadAgentTokens, agentTokenPath, mainTokenPath,
 } = await import('../web/agent-tokens.js')
-const { mayIssueCredentials } = await import('../web/routes/auth.js')
+const { mayActAsOwner, mayActAsOwnerOrFirstRun, FIRST_RUN_PATHS } = await import('../web/routes/auth.js')
 const { vaultReadRefused, principalOf } = await import('../web/vault-acl.js')
 const { tryHandleSchedules } = await import('../web/routes/schedules.js')
 const { tryHandleMessages } = await import('../web/routes/messages.js')
@@ -149,12 +149,15 @@ describe('isScheduleWrite / agentScopeDenial (pure policy)', () => {
     expect(d?.body.error).toBe(`only the main agent writes schedules; send the request to ${MAIN_AGENT_ID} via /api/messages`)
     expect(agentScopeDenial({ kind: 'token', agent: AGENT, tokenAgent: AGENT }, '/api/schedules', 'GET', MAIN_AGENT_ID)).toBeNull()
   })
-  it('a sub-agent token is never the owner: mayIssueCredentials is false for it, unchanged for the shared token', () => {
-    // no dashboard user exists yet in this DB, so the bare shared token IS the owner credential
+  it('a sub-agent token is never the owner: no first-run path passes it, the shared token passes the first-run ones only', () => {
+    // OWNERGATE4-1104: mayIssueCredentials is gone; the bare shared token passes only the closed first-run list.
     expect(listDashboardUsers()).toHaveLength(0)
-    expect(mayIssueCredentials({ kind: 'token' })).toBe(true)
-    expect(mayIssueCredentials({ kind: 'token', agent: AGENT })).toBe(true)
-    expect(mayIssueCredentials({ kind: 'token', agent: AGENT, tokenAgent: AGENT })).toBe(false)
+    expect(mayActAsOwner({ kind: 'token' })).toBe(false)
+    for (const why of FIRST_RUN_PATHS) {
+      expect(mayActAsOwnerOrFirstRun({ kind: 'token' }, undefined, why), why).toBe(true)
+      expect(mayActAsOwnerOrFirstRun({ kind: 'token', agent: AGENT }, undefined, why), why).toBe(true)
+      expect(mayActAsOwnerOrFirstRun({ kind: 'token', agent: AGENT, tokenAgent: AGENT }, undefined, why), why).toBe(false)
+    }
   })
 })
 
@@ -622,11 +625,10 @@ describe('HTTP: the dashboard gate in front of the real routes', () => {
     expect(k.json.ok).toBe(true)
   })
 
-  // Runs BEFORE the dashboard-user creation below (the last bypass case): with no
-  // login yet, the bare main token is the owner credential (mayIssueCredentials),
-  // so the main lane still creates a born-approved row, and the agent token is
-  // still refused by the binding.
-  it('approvals: before any dashboard user exists, the main token creates a born-approved row; the agent token cannot', async () => {
+  // Runs BEFORE the dashboard-user creation below (the last bypass case). OWNERGATE4-1104: with no login yet the
+  // bare main token is no longer the owner for approvals (not a first-run path): it is refused with setup_required,
+  // and the agent token is still refused by the binding.
+  it('approvals: before any dashboard user exists, neither the main token nor the agent token creates a born-approved row', async () => {
     expect(listDashboardUsers()).toHaveLength(0)
     const hash = 'b'.repeat(64)
     const agent = await call('POST', '/api/approvals', agentTok, {
@@ -637,8 +639,9 @@ describe('HTTP: the dashboard gate in front of the real routes', () => {
     const main = await call('POST', '/api/approvals', MAIN_TOKEN, {
       agent_id: MAIN_AGENT_ID, category: 'email_send', action_description: 'x', content_hash: hash, owner_approved_message_id: 3,
     })
-    expect(main.status, JSON.stringify(main.json)).toBe(201)
-    expect(main.json.status).toBe('approved')
+    expect(main.status, JSON.stringify(main.json)).toBe(403)
+    expect(main.json.code).toBe('owner_session_required')
+    expect(main.json.setup_required).toBe(true)
   })
 
   // The denylist draft's bypasses. Each must be 403 'agent-token-scope' for a
@@ -646,17 +649,23 @@ describe('HTTP: the dashboard gate in front of the real routes', () => {
   // main-token calls use bodies that stop at the handler's own validation, or
   // write only the in-memory DB).
   const bypasses: Array<{ what: string; method: string; path: string; agentBody: unknown; mainBody: unknown; mainStatus: number }> = [
+    // OWNERGATE4-1104: an applied import is no first-run path, so the main token reaches the handler and its owner
+    // gate refuses it before any login exists (403 owner_session_required, not the scope rule).
     { what: 'fleet import writes the schedule store', method: 'POST', path: '/api/fleet/import?apply=true',
       agentBody: { schemaVersion: 1, agents: [], scheduledTasks: [{ dirName: 'letezo', skillMd: 'x', config: {} }] },
-      mainBody: {}, mainStatus: 400 },
-    { what: 'device-key minting', method: 'POST', path: '/api/auth/device-keys', agentBody: { name: 'lopott-kulcs' }, mainBody: { name: 'fo-kulcs' }, mainStatus: 201 },
+      mainBody: {}, mainStatus: 403 },
+    // OWNERGATE4-1104: enrollment BEFORE minting, since the first-device path is open only while no key was ever issued.
     { what: 'bridge enrollment (mints a key)', method: 'POST', path: '/api/security/bridge-enroll', agentBody: { key_line: 'ssh-ed25519 AAAA x', name: 'lopott' }, mainBody: {}, mainStatus: 400 },
-    { what: 'terminal-input toggle', method: 'POST', path: '/api/terminal-input', agentBody: { enabled: true }, mainBody: {}, mainStatus: 400 },
+    { what: 'device-key minting', method: 'POST', path: '/api/auth/device-keys', agentBody: { name: 'lopott-kulcs' }, mainBody: { name: 'fo-kulcs' }, mainStatus: 201 },
+    // OWNERGATE3-1104: the main token passes the scope gate and reaches the handler, whose strict owner gate then
+    // refuses it: this table runs before any dashboard login exists, and the toggle never takes the first-run branch
+    // (403 owner_session_required + setup_required, not the scope rule).
+    { what: 'terminal-input toggle', method: 'POST', path: '/api/terminal-input', agentBody: { enabled: true }, mainBody: {}, mainStatus: 403 },
     // LAST on purpose: once a dashboard user exists, the bare main token no
     // longer issues credentials or approves, so every main-token call above
     // runs while there is still no login.
     { what: 'dashboard user creation', method: 'POST', path: '/api/auth/users',
-      agentBody: { username: 'lopott', password: 'Hosszu-jelszo-2026' }, mainBody: { username: 'fo-felhasznalo', password: 'Hosszu-jelszo-2026' }, mainStatus: 201 },
+      agentBody: { username: 'lopott', password: 'Hosszu-jelszo-2026' }, mainBody: { username: 'fo-felhasznalo', password: 'Hosszu-jelszo-2026', confirm_no_reset_path: true }, mainStatus: 201 },
   ]
 
   for (const b of bypasses) {
@@ -669,6 +678,8 @@ describe('HTTP: the dashboard gate in front of the real routes', () => {
       expect(String(a.json.error)).toContain('via /api/messages')
       const m = await call(b.method, b.path, MAIN_TOKEN, b.mainBody)
       expect(m.status, JSON.stringify(m.json)).toBe(b.mainStatus)
+      // The main token always gets past the scope gate: a 403 here is the handler's own owner gate, never this rule.
+      expect(m.json?.rule).toBeUndefined()
     })
   }
 
@@ -855,6 +866,11 @@ describe('HTTP: the dashboard gate in front of the real routes', () => {
     expectBinding403(await call('POST', '/api/skill-usage', agentTok, { agent_id: MAIN_AGENT_ID, skill_name: 'x', trigger_type: 'tool_call' }), 'skill-usage as main')
   })
 
+  it('gromzo relay (CODEXGROMZOCH1213): an agent token speaks on its own Gromzo channel only', async () => {
+    expectBinding403(await call('POST', '/api/gromzo-relay/reply', agentTok, { agent: OTHER, text: 'x' }), 'reply as another agent')
+    expectBinding403(await call('POST', '/api/gromzo-relay/typing', agentTok, { agent: MAIN_AGENT_ID, on: true }), 'typing as main')
+  })
+
   it('vault: an id the ACL lists for the caller 200; another agent\'s id, an unlisted id, ssh 403; listing names only; the main token unchanged', async () => {
     const own = await call('GET', '/api/vault/teszt-sajat', agentTok)
     expect(own.status, JSON.stringify(own.json)).toBe(200)
@@ -984,13 +1000,19 @@ const ALLOWLIST_SAMPLES: Array<[string, string]> = [
   ['POST', '/api/kanban/abc123/claim'], ['POST', '/api/kanban/abc123/release'], ['POST', '/api/kanban/abc123/move'],
   ['POST', '/api/kanban/abc123/comments'], ['POST', '/api/kanban/abc123/archive'], ['POST', '/api/kanban/abc123/unarchive'],
   ['POST', '/api/kanban/abc123/labels'], ['POST', '/api/kanban/abc123/blockers'],
+  ['GET', '/api/board/cards'], ['POST', '/api/board/cards'], ['GET', '/api/board/cards/abc123'],
+  ['POST', '/api/board/cards/abc123/comments'], ['POST', '/api/board/cards/abc123/move'], ['GET', '/api/board/report'],
   ['GET', '/api/memories'], ['GET', '/api/memories/42'], ['POST', '/api/memories'], ['PATCH', '/api/memories/42'], ['PUT', '/api/memories/42'],
   ['GET', '/api/daily-log'], ['GET', '/api/daily-log/dates'], ['POST', '/api/daily-log'],
-  ['GET', '/api/approvals'], ['GET', '/api/approvals/abc-123'], ['POST', '/api/approvals'], ['POST', '/api/approvals/abc-123/consume'],
+  ['GET', '/api/approvals'], ['GET', '/api/approvals/abc-123'], ['POST', '/api/approvals'], ['POST', '/api/approvals/abc-123/consume'], ['POST', '/api/schedule-proposals'], ['POST', '/api/voice-actions'],
   ['GET', '/api/agents'],
-  ['GET', '/api/vault'], ['GET', '/api/vault/teszt-sajat'], ['POST', '/api/vault/resolve'],
+  ['GET', '/api/vault'], ['GET', '/api/vault/teszt-sajat'], ['POST', '/api/vault/resolve'], ['GET', '/api/vault/web-logins'], ['POST', '/api/vault/web-logins/shop-example-com/login'],
   ['POST', '/api/agent-taskstate/alfa'], ['GET', '/api/agent-taskstate/alfa'], ['GET', '/api/agent-taskstate/alfa/replay'], ['POST', '/api/agent-taskstate/alfa/consume'],
-  ['POST', '/api/skill-usage'], ['POST', '/api/tool-log'], ['GET', '/api/voice/directive'],
+  ['POST', '/api/skill-usage'], ['POST', '/api/tool-log'], ['GET', '/api/voice/directive'], ['POST', '/api/voice/tts'],
+  ['POST', '/api/skills/propose'], ['GET', '/api/updates'],
+  ['GET', '/api/updates/rebase-plan'], ['GET', '/api/claude-plans/state'], ['GET', '/api/claude-plans/readiness'],
+  ['GET', '/api/promises'], ['POST', '/api/promises'], ['PUT', '/api/promises/0123abcd'],
+  ['POST', '/api/gromzo-relay/reply'], ['POST', '/api/gromzo-relay/typing'],
 ]
 
 // MEASURED on one production fleet: every dashboard call five sub-agents issued
@@ -1036,7 +1058,8 @@ const INDIRECT_SUBAGENT_CALLS: Array<[string, string]> = [
   ['POST', '/api/messages'], ['GET', '/api/messages'], ['PUT', '/api/messages/42'],
   ['POST', '/api/memories'], ['POST', '/api/daily-log'], ['POST', '/api/agent-taskstate/alfa'],
   ['GET', '/api/agent-taskstate/alfa/replay'], ['POST', '/api/agent-taskstate/alfa/consume'],
-  ['POST', '/api/skill-usage'], ['POST', '/api/tool-log'], ['GET', '/api/voice/directive'],
+  ['POST', '/api/skill-usage'], ['POST', '/api/tool-log'], ['GET', '/api/voice/directive'], ['POST', '/api/voice/tts'],
+  ['POST', '/api/skills/propose'], ['GET', '/api/updates'], ['GET', '/api/claude-plans/state'], ['GET', '/api/claude-plans/readiness'],
 ]
 
 describe('allowlist coverage and the measured replay', () => {
@@ -1113,6 +1136,12 @@ describe('allowlist coverage and the measured replay', () => {
       ['GET', '/api/vault/ssh-keys/abc'], ['GET', '/api/vault/ssh-servers/1'],
       // and an id the ACL does not list for the caller (the default: an empty file)
       ['GET', '/api/vault/teszt-sajat'],
+      // VAULTSZELES826 (0) replay, Samu 74563: these stay the main agent's. settings: the non-secret rows still carry
+      // the owner's ids (calendar, Slack/Telegram user, Drive folder); invites: live invite tokens; the rest are writes.
+      ['GET', '/api/settings'], ['GET', '/api/agents/samu/channels/slack/invites'], ['GET', '/api/gromzo/agents'],
+      ['POST', '/api/claude-plans'], ['POST', '/api/claude-plans/rotate'], ['GET', '/api/claude-plans/plan-a'],
+      ['POST', '/api/agents/marveen/restart'], ['POST', '/api/skills'], ['POST', '/api/skills/propose/x'], ['POST', '/api/updates'],
+      ['GET', '/api/updates/status'], ['GET', '/api/claude-plans/state/x'],
     ]
     for (const [m, p] of outside) {
       const r = await gateStatus(m, p, agentTok, resolver, undefined, {})
@@ -1190,7 +1219,7 @@ describe('gate invariants: identity lookup failure and the SSE pane stream', () 
 
   it('an identity lookup that throws fails CLOSED: 403 agent-identity-binding, the route never runs', async () => {
     const boom = () => { throw new Error('database is locked') }
-    const lookups = { messageRecipient: boom, memoryOwner: boom, approvalOwner: boom, approvalGrantee: boom }
+    const lookups = { messageRecipient: boom, messageParties: boom, memoryOwner: boom, approvalOwner: boom, approvalGrantee: boom }
     const cases: Array<[string, string, unknown]> = [
       ['PUT', '/api/messages/7', { status: 'done' }],
       ['PUT', '/api/memories/7', { content: 'x' }],
@@ -1214,6 +1243,92 @@ describe('gate invariants: identity lookup failure and the SSE pane stream', () 
     // The main token still opens it both ways (unchanged).
     expect((await gateRaw('GET', `${pane}?token=${MAIN_TOKEN}`, {}, resolver)).status).toBe(200)
     expect((await gateRaw('GET', pane, { authorization: `Bearer ${MAIN_TOKEN}` }, resolver)).status).toBe(200)
+  })
+})
+
+// ---- TTSBIND1125 (a): POST /api/voice/tts names the caller ----------------------
+
+describe('POST /api/voice/tts with a sub-agent token: agent is the caller, never a state_dir (TTSBIND1125)', () => {
+  const base = join(scratch.root, 'ttsbind', 'agents')
+  let agentTok = ''
+  let resolver: (t: string) => string | null = () => null
+  beforeAll(() => {
+    mkdirSync(join(base, AGENT), { recursive: true })
+    ensureAgentToken(AGENT, base, MAIN_TOKEN)
+    agentTok = readFileSync(agentTokenPath(AGENT, base), 'utf-8')
+    resolver = createAgentTokenResolver({ baseDir: base, mainToken: MAIN_TOKEN })
+  })
+
+  // The directive's shape: text/plain body, the fields in the query string. Or a JSON body (the older shape).
+  async function tts(token: string, query: Record<string, string>, body: { text?: string; json?: unknown } = { text: 'szia' }, extra: Record<string, string> = {}) {
+    const out: { status: number; body: Record<string, unknown>; auth: unknown; req?: http.IncomingMessage } = { status: 0, body: {}, auth: null }
+    const res = {
+      writeHead(code: number) { out.status = code; return res },
+      end(data?: unknown) { try { out.body = JSON.parse(String(data ?? '{}')) } catch { /* non-JSON */ } },
+      setHeader() { return res },
+    } as unknown as http.ServerResponse
+    const isJson = body.json !== undefined
+    const req = Readable.from([Buffer.from(isJson ? JSON.stringify(body.json) : body.text ?? '')]) as unknown as http.IncomingMessage
+    ;(req as unknown as { headers: Record<string, string> }).headers = {
+      authorization: `Bearer ${token}`, 'content-type': isJson ? 'application/json' : 'text/plain; charset=utf-8', ...extra,
+    }
+    out.req = req
+    const url = new URL(`http://127.0.0.1/api/voice/tts?${new URLSearchParams(query)}`)
+    out.auth = await gateRequest(req, res, url, url.pathname, 'POST', { dashboardToken: MAIN_TOKEN, resolveAgentToken: resolver, mainAgentId: MAIN_AGENT_ID })
+    if (out.auth !== null) out.status = 200 // passed the gate; the route decides from here
+    return out
+  }
+  const DIR = '/home/x/.claude/channels/telegram'
+
+  it('agent=<itself> passes the gate (the directive\'s command), and the route still gets the body', async () => {
+    const r = await tts(agentTok, { chat_id: '123', agent: AGENT, voice_model: 'm' })
+    expect(r.status, JSON.stringify(r.body)).toBe(200)
+    expect((r.auth as { tokenAgent?: string }).tokenAgent).toBe(AGENT)
+    const { readBody } = await import('../web/http-helpers.js')
+    expect((await readBody(r.req!)).toString()).toBe('szia')
+    expect((await tts(agentTok, { chat_id: '123' }, { json: { text: 'szia', chat_id: '123', agent: AGENT } })).status).toBe(200)
+  })
+
+  it('agent=<another agent> is 403 agent-identity-binding, in the query and in a JSON body', async () => {
+    for (const r of [
+      await tts(agentTok, { chat_id: '123', agent: OTHER }),
+      await tts(agentTok, { chat_id: '123', agent: MAIN_AGENT_ID }),
+      await tts(agentTok, { chat_id: '123' }, { json: { text: 'szia', chat_id: '123', agent: OTHER } }),
+      // a JSON request is read from the body (as the route does): ?agent=<itself> beside it changes nothing
+      await tts(agentTok, { chat_id: '123', agent: AGENT }, { json: { text: 'szia', chat_id: '123', agent: OTHER } }),
+      // no agent at all names nobody
+      await tts(agentTok, { chat_id: '123' }),
+    ]) {
+      expect(r.status).toBe(403)
+      expect(r.body.rule).toBe('agent-identity-binding')
+      expect(r.body.agent).toBe(AGENT)
+    }
+  })
+
+  it('the state_dir shape is 403 with a sub-agent token, alone or beside agent=<itself>', async () => {
+    for (const r of [
+      await tts(agentTok, { chat_id: '123', state_dir: DIR }),
+      await tts(agentTok, { chat_id: '123', agent: AGENT, state_dir: DIR }),
+      await tts(agentTok, { chat_id: '123' }, { json: { text: 'szia', chat_id: '123', state_dir: DIR } }),
+    ]) {
+      expect(r.status).toBe(403)
+      expect(r.body.rule).toBe('agent-identity-binding')
+      expect(String(r.body.error)).toContain('state_dir')
+    }
+  })
+
+  it('with no raw request to judge, the binding fails CLOSED', () => {
+    expect(agentIdentityViolation(AGENT, 'POST', '/api/voice/tts', undefined, MAIN_AGENT_ID)).toContain('could not be read')
+  })
+
+  it('the shared token keeps today\'s behaviour: any agent, the state_dir shape, with or without X-Agent-Id', async () => {
+    for (const extra of [{}, { 'x-agent-id': AGENT }] as Array<Record<string, string>>) {
+      for (const q of [{ chat_id: '123', agent: OTHER }, { chat_id: '123', agent: MAIN_AGENT_ID }, { chat_id: '123', state_dir: DIR }] as Array<Record<string, string>>) {
+        const r = await tts(MAIN_TOKEN, q, { text: 'szia' }, extra)
+        expect(r.status, JSON.stringify(q)).toBe(200)
+        expect((r.auth as { tokenAgent?: string }).tokenAgent).toBeUndefined()
+      }
+    }
   })
 })
 

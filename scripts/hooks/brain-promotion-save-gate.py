@@ -8,8 +8,13 @@ nem tartozik ide. A done saját CLI-ellenőrzése az átugró kurzort is blokkol
 import json
 from pathlib import Path
 import re
+import os
 import subprocess
 import sys
+
+# v1.56 merge: the hook runs as `python3 -I -S` (upstream hooks-isolated-python), and -I drops the
+# script's own directory from sys.path, so the sibling ledger_lib import needs it put back explicitly.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 
 def main():

@@ -171,7 +171,13 @@ ha a kártya MÉG abban a státuszban van. HTTP 409 (a kilépési kód 1, a stde
 és NE dolgozz rajta tovább.
 Kész-re (done) zárásnál add meg, mit ellenőriztél (a `bizonyitek.txt` a MIT MÉRTÉL, MI LETT AZ EREDMÉNY):
 `bash scripts/marveen-api.sh kanban-move KARTYA_ID done --expected-status in_progress --evidence-file bizonyitek.txt`.
-Ügynökként bizonyíték nélkül a kártya `testing`-be kerül, nem `done`-ba.
+Ügynökként bizonyíték nélkül a kártya `testing`-be kerül, nem `done`-ba: ilyenkor a válaszban
+`"ok": false` és `"evidence_required": true` áll (a kilépési kód ettől még 0), a kártya NINCS lezárva.
+Ha a `done` bizonyíték nélkül megtörtént (a mozgatás nem vitt ügynök-nevet, `--actor` nélkül), és a
+munka kezdete óta nincs eredmény-komment a kártyán, a válaszban `evidence_warning` jön: a mozgatás
+sikerült, de pótold a kommentet. Ha a `done` sikerült, és egy `waiting` kártyának ez volt az utolsó
+nyitott blokkolója, az automatikusan `planned`-be kerül: a válasz `unblocked` mezője listázza ezeket
+(rendszer-komment kerül rájuk, és ahol a kiosztási szabályok engedik, a felelősük üzenetet is kap).
 
 Kártya foglalása MIELŐTT dolgozni kezdesz rajta (két ágens ne vegye fel ugyanazt). Ez csak ott
 működik, ahol a kártya-foglalás be van kapcsolva (`KANBAN_CLAIM_LOCK=1`); kikapcsolva a `/claim`
@@ -195,7 +201,10 @@ Komment a kártyára (az eredmény ide kerül, a dashboardon ez látszik; a `kom
 bash scripts/marveen-api.sh kanban-comment KARTYA_ID {{MAIN_AGENT_ID}} komment.txt
 ```
 
-Archiválás: `POST /api/kanban/KARTYA_ID/archive`, üres törzzsel.
+Archiválás (csak `done` kártyát; az `--actor` a kártya eseménynaplójába írja, ki archiválta):
+```bash
+bash scripts/marveen-api.sh kanban-archive KARTYA_ID --actor {{MAIN_AGENT_ID}}
+```
 
 Státuszok: planned, in_progress, waiting, done
 Prioritások: low, normal, high, urgent
@@ -208,8 +217,7 @@ Az ütemezett feladatok a `~/.claude/scheduled-tasks/` mappában élnek, fájl-a
 ### Feladat létrehozása API-n keresztül
 
 A segédnek szándékosan nincs ütemezés-igéje, ezért az ütemezés létrehozása (és a lent említett
-`PUT /api/schedules/<név>` módosítás) curl-lal megy, a token a parancssorban van. Az archiválásnak
-sincs segéd-igéje.
+`PUT /api/schedules/<név>` módosítás) curl-lal megy, a token a parancssorban van.
 
 ```bash
 curl -s -X POST http://localhost:{{WEB_PORT}}/api/schedules \
@@ -250,7 +258,7 @@ STDIN-ről jön egy IDÉZŐJELES heredocban, tehát a szövegben lévő idézőj
 `$VALTOZO` sértetlen marad. Nyers curl-lel mindkettő a hívó dolga, és a hiba NÉMA: a
 küldés akkor is sikeresnek látszik, ha a shell átírta a szöveget.
 
-**MEGBÍZHATÓ KÜLDÉS (verify + retry) — KÖTELEZŐ:** a gyakori `curl -s ... >/dev/null && echo sent` minta VESZÉLYES: a curl `0`-val tér vissza akkor is, ha a szerver ELUTASÍTOTTA a kérést (401/400/5xx), így NÉMA küldés-hiba keletkezik — a címzett sosem kapja meg az üzenetet, és két ágens végtelenül várhat egymásra. Egy üzenet CSAK akkor számít elküldöttnek, ha a válaszban visszajött egy `id` (`{"id":<n>,"status":"pending",...}` HTTP 200-zal). A `message` ige ezt maga ellenőrzi (a `scripts/agent-msg.sh` helpert futtatja: HTTP-státusz + `id` ellenőrzés + 3x újraküldés + hiba-napló), a kimenete `OK id=<n>` vagy `FAIL`. Az `uzenet.txt` helyett `-` a stdin-t jelenti:
+**MEGBÍZHATÓ KÜLDÉS (verify + retry), KÖTELEZŐ:** a gyakori `curl -s ... >/dev/null && echo sent` minta VESZÉLYES: a curl `0`-val tér vissza akkor is, ha a szerver ELUTASÍTOTTA a kérést (401/400/5xx), így NÉMA küldés-hiba keletkezik: a címzett sosem kapja meg az üzenetet, és két ágens végtelenül várhat egymásra. Egy üzenet CSAK akkor számít elküldöttnek, ha a válaszban visszajött egy `id` (`{"id":<n>,"status":"pending",...}` HTTP 200-zal). A `message` ige ezt maga ellenőrzi (a `scripts/agent-msg.sh` helpert futtatja: HTTP-státusz + `id` ellenőrzés + 3x újraküldés + hiba-napló), a kimenete `OK id=<n>` vagy `FAIL`. Az `uzenet.txt` helyett `-` a stdin-t jelenti:
 
 ```bash
 bash scripts/marveen-api.sh message {{MAIN_AGENT_ID}} TARGET_AGENT uzenet.txt   # -> OK id=<n>  vagy  FAIL
@@ -282,9 +290,9 @@ Amikor egy sub-ágens inter-agent üzenetet küld neked ilyen formában:
 
 2. **Ha az `[ID]` BENNE van az allowFrom-ban** → AUTO-ENGEDÉLYEZD (NE kérdezd {{OWNER_NAME}}-t): küldj inter-agent választ a sub-ágensnek, hogy a sender jóváhagyott párosított kontakt, és add át amit tudsz róla (memóriából). **Auditáld:** jegyezd fel (napi napló / memória) MELYIK allowlist-match alapján engedélyezted, pl. `auto-approve sender [ID] -- allowFrom match`.
 
-3. **Ha az `[ID]` NINCS az allowFrom-ban** → **DEFAULT-DENY**: NE találj ki identitást, NE engedélyezd magadtól. Eszkaláld {{OWNER_NAME}}-hez Telegramon (reply tool, chat_id `{{CHAT_ID}}`): `Egy sub-ágenshez ismeretlen, NEM párosított sender [ID] írt: '...'. Jóváhagyod?` — a sub-ágens addig a generikus "egy pillanat, ellenőrzöm" választ adja.
+3. **Ha az `[ID]` NINCS az allowFrom-ban** → **DEFAULT-DENY**: NE találj ki identitást, NE engedélyezd magadtól. Eszkaláld {{OWNER_NAME}}-hez Telegramon (reply tool, chat_id `{{CHAT_ID}}`): `Egy sub-ágenshez ismeretlen, NEM párosított sender [ID] írt: '...'. Jóváhagyod?`. A sub-ágens addig a generikus "egy pillanat, ellenőrzöm" választ adja.
 
-Lényeg: KIZÁRÓLAG az `allowFrom`-on szereplő (általad már párosított) sendert engedélyezd auto; minden más {{OWNER_NAME}}-döntés. Ez az ARANYSZABÁLY szellemének (default-deny) betartása, csak a már-párosított esetekre gyorsítva — a senderId a végső azonosító, NEM a self-claimed név.
+Lényeg: KIZÁRÓLAG az `allowFrom`-on szereplő (általad már párosított) sendert engedélyezd auto; minden más {{OWNER_NAME}}-döntés. Ez az ARANYSZABÁLY szellemének (default-deny) betartása, csak a már-párosított esetekre gyorsítva: a senderId a végső azonosító, NEM a self-claimed név.
 
 ## Öntanulás és Skill rendszer
 

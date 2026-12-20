@@ -44,6 +44,7 @@ vi.mock('../web/context-guard-store.js', async () => {
   return { readContextGuardConfig: () => normalizeContextGuardConfig({ idleFlushEnabled: true, idleMinutes: 20 }) }
 })
 vi.mock('../web/agent-process.js', () => ({
+  withTmuxBatch: (fn: () => unknown) => fn(),
   agentRunState: () => 'running',
   agentSessionName: (n: string) => `agent-${n}`,
   restartAgentProcess: async () => { h.restartAt = Date.now(); return { ok: true } },
@@ -74,6 +75,8 @@ vi.mock('../web/agent-config.js', () => ({
   agentDir: (n: string) => join(ROOT, 'agents', n),
   readAgentModel: () => null,
   readAgentRemoteHost: () => null,
+  readAgentEngineConfig: () => ({ engine: 'claude', codexConfigDir: null }),
+  readAgentEngineConfigSafe: () => ({ engine: 'claude', codexConfigDir: null }),
   readAgentWorksourceChannel: () => h.worksource,
 }))
 vi.mock('../web/main-transcript-root.js', () => ({ configDirFor: () => undefined }))
@@ -82,6 +85,7 @@ vi.mock('../web/active-model.js', () => ({
   readActiveModelFromProjectDir: () => null,
   readTranscriptMtimeFromProjectDir: () => T0 - 120 * MIN, // quiet for 2 h
   readTranscriptTailFromProjectDir: () => null,
+  readLastTurnActivityMs: () => null,
 }))
 vi.mock('../web/main-agent.js', () => ({ MAIN_CHANNELS_SESSION: 'marveen-channels' }))
 vi.mock('../notify.js', () => ({ notifyChannel: async () => {} }))
@@ -90,6 +94,12 @@ vi.mock('../db.js', () => ({
     if (tag === 'context-guard restart notice') h.messages.push(content)
     return { id: 1 }
   },
+  // Card 2e1a5659: the resume send now goes through resume-queue-drain, which
+  // reads the recipient's pending rows before falling back to the plain
+  // directive send. Empty pending = byte-identical legacy resume, which is the
+  // scenario these hold-semantics tests exercise; without this export the
+  // drain throws on an undefined db call and the resume never lands.
+  getPendingMessages: () => [],
 }))
 
 type Runner = typeof import('../web/context-guard-runner.js')
@@ -108,6 +118,7 @@ async function boot(): Promise<{ runner: Runner; hold: Hold }> {
 }
 
 beforeEach(() => {
+  vi.stubEnv('ROUTER_BATCH_INJECT_AGENTS', 'some-other-agent')
   h.ready = false
   h.sendGate = null
   h.resumeSends = 0
@@ -123,6 +134,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.unstubAllEnvs()
   for (const t of timers) clearInterval(t)
   timers = []
   vi.clearAllTimers()

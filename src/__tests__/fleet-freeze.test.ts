@@ -1,6 +1,6 @@
 // KILLSWITCH1022: the fleet freeze ("piros gomb"). Switching it on is open to any
 // dashboard credential (an agent may pull the brake); lifting it takes the owner,
-// through the SAME predicate as issuing credentials (mayIssueCredentials, #2163).
+// through the owner gate (mayActAsOwner, #2163; OWNERGATE4-1104: also before the first login).
 import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from 'vitest'
 import type http from 'node:http'
 import { Readable } from 'node:stream'
@@ -19,6 +19,7 @@ const running = new Set<string>()
 const stopSpy = vi.hoisted(() => vi.fn())
 const startSpy = vi.hoisted(() => vi.fn())
 vi.mock('../web/agent-process.js', () => ({
+  withTmuxBatch: (fn: () => unknown) => fn(),
   isAgentRunning: (n: string) => running.has(n),
   agentHasChannel: (n: string) => n === 'zara',
   stopAgentProcess: async (n: string) => { stopSpy(n); running.delete(n); return { ok: true } },
@@ -26,7 +27,7 @@ vi.mock('../web/agent-process.js', () => ({
 }))
 vi.mock('../web/agent-config.js', async (orig) => ({ ...(await orig<typeof import('../web/agent-config.js')>()), listAgentNames: () => ['samu', 'zara', 'iris', 'marveen', 'kint'], readAgentRemoteHost: (n: string) => (n === 'kint' ? 'vps.example' : null) }))
 const notifySpy = vi.hoisted(() => vi.fn(async (_text: string) => {}))
-vi.mock('../notify.js', async (orig) => ({ ...(await orig<typeof import('../notify.js')>()), notifyOwner: notifySpy }))
+vi.mock('../notify.js', async (orig) => ({ ...(await orig<typeof import('../notify.js')>()), notifyOwner: notifySpy, ownerPrivateRoute: async () => ({ ok: true, via: 'telegram' }) }))
 
 const { initDatabase, getDb } = await import('../db.js')
 const { tryHandleFleetFreeze } = await import('../web/routes/fleet-freeze.js')
@@ -139,10 +140,14 @@ describe('lifting it: the owner only, the #2163 predicate', () => {
     expect(isFleetFrozen()).toBe(false)
   })
 
-  it('before the first login exists the token is the one owner credential there is', async () => {
+  // OWNERGATE4-1104: unfreeze is no first-run path; an agent could otherwise lift the brake on an install without a login.
+  it('before the first login exists the token cannot lift it either: 403 setup_required, still frozen', async () => {
     await freeze(TOKEN)
-    expect((await unfreeze(TOKEN)).status).toBe(200)
-    expect(isFleetFrozen()).toBe(false)
+    const r = await unfreeze(TOKEN)
+    expect(r.status).toBe(403)
+    expect(r.json.code).toBe('owner_session_required')
+    expect(r.json.setup_required).toBe(true)
+    expect(isFleetFrozen()).toBe(true)
   })
 })
 
@@ -206,7 +211,7 @@ describe('the loops', () => {
     ['web/context-guard-runner.ts', /setInterval\(whileNotFrozen\('context-guard', sweep\), INTERVAL_MS\)/],
     ['web/context-restart-gate-runner.ts', /if \(frozenSkip\('context-restart-gate'\)\) \{\s*scheduleSweep\(name, DISABLED_RECHECK_MS\)\s*return\s*\}/],
     ['web/model-fallback-runner.ts', /setInterval\(whileNotFrozen\('model-fallback', sweep\), INTERVAL_MS\)/],
-    ['web/inbox-nudge-watcher.ts', /setInterval\(whileNotFrozen\('inbox-nudge', \(\) => \{ void tick\(\) \}\), INBOX_NUDGE_INTERVAL_MS\)/],
+    ['web/inbox-nudge-watcher.ts', /setInterval\(whileNotFrozen\('inbox-nudge', \(\) => \{ void runWatcherInterval\(\) \}\), VOICE_NUDGE_INTERVAL_MS\)/],
     ['web/stuck-input-watcher.ts', /setInterval\(whileNotFrozen\('stuck-input', \(\) => \{ void sweep\(\) \}\), INTERVAL_MS\)/],
     ['web/stuck-tool-call-watcher.ts', /setInterval\(whileNotFrozen\('stuck-tool-call', \(\) => \{ void sweep\(\) \}\), INTERVAL_MS\)/],
     ['web/channel-monitor.ts', /setInterval\(whileNotFrozen\('channel-monitor', \(\) => \{ void check\(\) \}\), 60000\)/],
@@ -296,16 +301,32 @@ describe("the dashboard's own Claude calls and the worker session", () => {
     const twice = withFleetFreezeGate(once)
     const pre = (twice.hooks as any).PreToolUse
     expect(pre).toHaveLength(2)
-    expect(pre[0]).toEqual({ matcher: '*', hooks: [{ type: 'command', command: WORKER_FREEZE_GATE_CMD, timeout: 5 }] })
+    expect(pre[0]).toEqual({ matcher: '*', hooks: [{ type: 'command', command: WORKER_FREEZE_GATE_CMD, timeout: 15, onFailure: 'block' }] })
     expect(pre[1]).toEqual(other)
     expect((twice.hooks as any).Stop).toEqual([{ hooks: [] }])
     expect(twice.enabledPlugins).toEqual({ x: false })
     expect(WORKER_FREEZE_GATE_CMD).toContain(join('scripts', 'hooks', 'fleet-freeze-gate.sh'))
   })
 
-  it('ensureWorkerCwd writes the worker settings through withFleetFreezeGate', () => {
+  it('the fleet-freeze gate waits 15 s in the project settings and the sub-agent template (owner decision 2026-11-19)', () => {
+    // Code Mode runs many tool calls at once; at 5 s the gate itself timed out under load, and a timed-out gate denies.
+    const repo = join(__dirname, '..', '..')
+    const project = JSON.parse(readFileSync(join(repo, '.claude', 'settings.json'), 'utf8'))
+    const template = JSON.parse(readFileSync(join(repo, 'templates', 'settings.json.template'), 'utf8'))
+    for (const settings of [project, template]) {
+      const gates = (settings.hooks.PreToolUse as Array<{ hooks: Array<{ command: string; timeout?: number }> }>)
+        .flatMap((g) => g.hooks)
+        .filter((h) => h.command.includes('fleet-freeze-gate.sh'))
+      expect(gates).toHaveLength(1)
+      expect(gates[0].timeout).toBe(15)
+    }
+  })
+
+  it('ensureWorkerCwd writes the worker settings through withWorkerGates, which applies withFleetFreezeGate first', () => {
     const src = readFileSync(join(__dirname, '..', 'web', 'agent-worker.ts'), 'utf-8')
-    expect(src).toMatch(/writeFileSync\(settingsPath, JSON\.stringify\(withFleetFreezeGate\(\{/)
+    expect(src).toMatch(/writeFileSync\(settingsPath, JSON\.stringify\(withWorkerGates\(withWorkerMailDeny\(\{/)
+    // ENVRELAXGATE1104: the worker gates build on the freeze gate, never instead of it
+    expect(src).toMatch(/export function withWorkerGates\(settings: WorkerSettings\): WorkerSettings \{\n  const out = withFleetFreezeGate\(settings\)/)
   })
 })
 
@@ -348,6 +369,33 @@ describe('the tool-call hook', () => {
     writeFileSync(FLEET_FREEZE_PATH, '{}')
     expect(run(cmd, { CLAUDE_PROJECT_DIR: REPO }).status).toBe(2)
     expect(existsSync(FLEET_FREEZE_PATH)).toBe(true)
+  })
+
+  // A gate that cannot run (file missing: bash exits 127; the template's old form exited 0) must block, not let every
+  // call through while the fleet is frozen: all three wirings carry the fail-closed tail.
+  it('a missing gate file blocks (exit 2, fail-closed) in the template, the project settings and the worker settings', async () => {
+    const { WORKER_FREEZE_GATE_CMD } = await import('../web/agent-worker.js')
+    const { GATE_FAIL_CLOSED_TAG } = await import('../web/agent-scaffold.js')
+    const real = join(REPO, 'scripts', 'hooks', 'fleet-freeze-gate.sh')
+    const missing = join(ROOT, 'nincs', 'fleet-freeze-gate.sh')
+    const template = hookCommandFrom(readFileSync(join(REPO, 'templates', 'settings.json.template'), 'utf-8').split('{{PROJECT_ROOT}}').join(REPO))
+    const project = hookCommandFrom(readFileSync(join(REPO, '.claude', 'settings.json'), 'utf-8')).split('$CLAUDE_PROJECT_DIR').join(REPO)
+    // PROJECT_ROOT is this test's scratch root, which has no gate launcher: point it at the repo's (HOOKFAILCLOSED1202).
+    const worker = WORKER_FREEZE_GATE_CMD.split(join(ROOT, 'scripts', 'hooks', 'fleet-freeze-gate.sh')).join(real)
+      .split(join(ROOT, 'scripts', 'hooks', 'gate-run.sh')).join(join(REPO, 'scripts', 'hooks', 'gate-run.sh'))
+    rmSync(FLEET_FREEZE_PATH, { force: true })
+    for (const cmd of [template, project, worker]) {
+      expect(cmd).toContain(real)
+      expect(run(cmd).status).toBe(0)
+      const r = run(cmd.split(real).join(missing))
+      expect(r.status, cmd).toBe(2)
+      expect(r.stderr).toContain(GATE_FAIL_CLOSED_TAG)
+    }
+    writeFileSync(FLEET_FREEZE_PATH, '{}')
+    const r = run(worker)
+    expect(r.status).toBe(2)
+    expect(r.stderr).toMatch(/FLOTTA FAGYASZTVA/)
+    expect(r.stderr).not.toContain(GATE_FAIL_CLOSED_TAG)
   })
 
   it('without the override the gate watches <install>/store/fleet-freeze.json', () => {

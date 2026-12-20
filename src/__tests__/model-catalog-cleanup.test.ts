@@ -22,7 +22,7 @@ describe('IT-1569 modellkatalógus kompatibilitás', () => {
     for (const [alias, previous, selected] of [
       ['opus', 'claude-opus-5[1m]', 'claude-opus-5-5[1m]'],
       ['sonnet', 'claude-sonnet-5', 'claude-sonnet-5-5'],
-      ['haiku', 'claude-haiku-4-5-20251001', 'claude-haiku-5-5'],
+      ['haiku', 'claude-haiku-4-5', 'claude-haiku-5-5'] /* v1.56: upstream's haiku alias is the undated claude-haiku-4-5 */,
     ]) {
       expect(resolveModelId(alias)).toBe(previous)
       expect(resolveSelectedModelId(alias)).toBe(selected)
@@ -40,7 +40,7 @@ describe('IT-1569 modellkatalógus kompatibilitás', () => {
     const dir = join(process.cwd(), '.offline-model-catalog-store', 'agents', 'old-agent')
     mkdirSync(dir, { recursive: true })
     const path = join(dir, 'agent-config.json')
-    for (const [saved, resolved] of [['opus', 'claude-opus-5[1m]'], ['sonnet', 'claude-sonnet-5'], ['haiku', 'claude-haiku-4-5-20251001'], ['claude-opus-5[1m]', 'claude-opus-5[1m]']]) {
+    for (const [saved, resolved] of [['opus', 'claude-opus-5[1m]'], ['sonnet', 'claude-sonnet-5'], ['haiku', 'claude-haiku-4-5'], ['claude-opus-5[1m]', 'claude-opus-5[1m]']]) {
       const raw = JSON.stringify({ model: saved, description: 'Megőrzendő mező' })
       writeFileSync(path, raw)
       expect(readAgentModel('old-agent')).toBe(resolved)
@@ -146,11 +146,13 @@ describe('IT-1569 modellkatalógus kompatibilitás', () => {
       const elements: Record<string, Select | Group> = { editAgentModel: sel, deepseekModelGroup: stale, openrouterAutoGroup: auto, openrouterManualGroup: manual }
       const source = readFileSync(join(process.cwd(), 'web/app.js'), 'utf8')
       const start = source.indexOf('function applyOpenRouterLegacyGate(sel)')
-      const body = source.slice(start, source.indexOf('function updateCustomModelIdRow(selectEl)', start))
+      const body = source.slice(start, source.indexOf('async function markMissingCustomProvider(', start) /* v1.56: upstream code follows */)
       const context = {
         document: { getElementById: (id: string) => elements[id] ?? null, createElement: () => new Option() },
         currentAgent: { model, name: 'old-agent' }, openrouterCurated: new Set(),
         applyClaudeCliGate() {}, updateCustomModelIdRow() {},
+        // v1.56: upstream labels the DeepSeek/MiniMax options through setServerModelLabel (HOSTINGERI18NFU2)
+        setServerModelLabel(opt: { textContent: string }, m: { label: string }) { opt.textContent = m.label }, t: (k: string) => k, markMissingCustomProvider() {},
         fetch: async () => ({ ok: true, json: async () => ({
           deepseek: [{ id: 'deepseek-flash', label: 'Flash' }],
           openrouter: { tiers: [{ autoId: 'openrouter-auto:tier0', auto: 'meta-llama/llama-3.3-70b-instruct:free', autoWarning: 'Legacy: nem ajánlott' }] },
@@ -167,7 +169,7 @@ describe('IT-1569 modellkatalógus kompatibilitás', () => {
   it('a pending metaadatválasz megőrzi a mentett modelltől eltérő, még nem mentett UI-választást', async () => {
     const source = readFileSync(join(process.cwd(), 'web/app.js'), 'utf8')
     const start = source.indexOf('function applyOpenRouterLegacyGate(sel)')
-    const body = source.slice(start, source.indexOf('function updateCustomModelIdRow(selectEl)', start))
+    const body = source.slice(start, source.indexOf('async function markMissingCustomProvider(', start) /* v1.56: upstream code follows */)
     const sel = { value: 'claude-sonnet-5', options: [
       { value: 'claude-sonnet-5', dataset: {} }, { value: 'claude-sonnet-5-5', dataset: {} },
     ] }
@@ -176,7 +178,9 @@ describe('IT-1569 modellkatalógus kompatibilitás', () => {
     const context = {
       document: { getElementById: (id: string) => id === 'editAgentModel' ? sel : null },
       currentAgent: { name: 'old-agent', model: 'claude-sonnet-5' }, openrouterCurated: new Set(),
-      applyClaudeCliGate() {}, updateCustomModelIdRow() {}, fetch: () => response,
+      applyClaudeCliGate() {}, updateCustomModelIdRow() {},
+        // v1.56: upstream labels the DeepSeek/MiniMax options through setServerModelLabel (HOSTINGERI18NFU2)
+        setServerModelLabel(opt: { textContent: string }, m: { label: string }) { opt.textContent = m.label }, t: (k: string) => k, markMissingCustomProvider() {}, fetch: () => response,
     }
     const pending = runInNewContext(body + '\nloadAvailableModels()', context)
     sel.value = 'claude-sonnet-5-5'
@@ -226,7 +230,7 @@ describe('IT-1569 modellkatalógus kompatibilitás', () => {
     const elements: Record<string, Select | Group> = { editAgentModel: sel, deepseekModelGroup: deepseek, ollamaModelGroup: ollama }
     const source = readFileSync(join(process.cwd(), 'web/app.js'), 'utf8')
     const modelStart = source.indexOf('function applyOpenRouterLegacyGate(sel)')
-    const modelBody = source.slice(modelStart, source.indexOf('function updateCustomModelIdRow(selectEl)', modelStart))
+    const modelBody = source.slice(modelStart, source.indexOf('async function markMissingCustomProvider(', modelStart) /* v1.56: upstream code follows */)
     const ollamaStart = source.indexOf('async function loadOllamaModels()')
     const ollamaBody = source.slice(ollamaStart, source.indexOf('// Populates the DeepSeek optgroups', ollamaStart))
     const initStart = source.indexOf('  // A mentett modell szinkron inicializálása')
@@ -238,6 +242,8 @@ describe('IT-1569 modellkatalógus kompatibilitás', () => {
       document: { getElementById: (id: string) => elements[id] ?? null, createElement: () => new Option() },
       currentAgent: { name: 'old-agent', model: saved }, openrouterCurated: new Set(), lastAvailableModelsData: null,
       applyClaudeCliGate() {}, updateCustomModelIdRow() {},
+        // v1.56: upstream labels the DeepSeek/MiniMax options through setServerModelLabel (HOSTINGERI18NFU2)
+        setServerModelLabel(opt: { textContent: string }, m: { label: string }) { opt.textContent = m.label }, t: (k: string) => k, markMissingCustomProvider() {},
       availablePending: null as Promise<unknown> | null, ollamaPending: null as Promise<unknown> | null,
       fetch: (url: string) => new Promise(resolve => { resolvers[url] = resolve }),
     }

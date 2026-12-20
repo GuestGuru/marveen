@@ -6,9 +6,9 @@ import { fileURLToPath } from 'node:url'
 import { readEnvFile } from './env.js'
 import { parseLabelPalette } from './css-color.js'
 import { resolveFleetVenvDir } from './fleet-venv.js'
-import { DISTRIBUTION_DEFAULT_AGENT_MODEL } from './config-registry.js'
-import { FIXED_RESERVED_AGENT_IDS } from './web/sanitize.js'
-import { getProviderType, getChannelToken, getChannelChatId, type ChannelProviderType } from './channel-provider.js'
+import { DISTRIBUTION_DEFAULT_AGENT_MODEL, getSettingDefinition, isOverridesOnly } from './config-registry.js'
+import { FIXED_RESERVED_AGENT_IDS, MESSAGE_LAYER_RESERVED_AGENT_IDS } from './web/sanitize.js'
+import { getProviderType, getMainChannelToken, getChannelChatId, type ChannelProviderType } from './channel-provider.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
@@ -39,7 +39,12 @@ function readConfigOverrides(): Record<string, unknown> {
 const overrides = readConfigOverrides()
 // Effective raw value for a registry-backed key consumed at boot:
 // config-overrides.json wins, then .env. Callers apply their own default.
-function cfg(key: string): string | undefined {
+export function cfg(key: string): string | undefined {
+  // ENVRELAXGATE1104 step 2: cfg() has its own override > .env order, so an overrides-only (security) key read here
+  // would let a loosening .env line count. Such a key goes through the settings store; refusing here keeps a future
+  // boot-time reader from bypassing the rule.
+  const def = getSettingDefinition(key)
+  if (def && isOverridesOnly(def)) throw new Error(`cfg(): ${key} is overrides-only; read it through the settings store`)
   const ov = overrides[key]
   if (ov !== undefined && ov !== null && String(ov).length > 0) return String(ov)
   return env[key]
@@ -150,6 +155,24 @@ export const DEFAULT_AGENT_MODEL =
 // configured value is the operator's choice and is never replaced.
 export const DEFAULT_AGENT_MODEL_IS_DISTRIBUTION = !cfg('DEFAULT_AGENT_MODEL')
 
+// WORKERMODELFAST1109: the FAST worker session's model. Empty means the same chain
+// as the slow worker, so nothing changes until it is set. A separate key because the
+// fast session only gets short conversational jobs (under 300 characters, no
+// analysis keyword -- classifyPriority), for which the strongest model is overkill.
+export const WORKER_MODEL_FAST = cfg('MARVEEN_WORKER_MODEL_FAST') || ''
+
+// CUSTOMTHEMERACE1204: the optional dashboard theme (store/custom-theme.css) is off unless
+// .env sets DASHBOARD_CUSTOM_THEME=1 (read at boot; see docs/en/custom-theme.md).
+export const DASHBOARD_CUSTOM_THEME = (env['DASHBOARD_CUSTOM_THEME'] ?? '').trim() === '1'
+
+// WORKEROAUTHFILE: an optional setup-token file of its OWN per background worker
+// (slow / fast), so the workers can run on another plan than the fleet token.
+// Empty or absent = the worker keeps the fleet token exactly as before. A value
+// that is set but unusable refuses the worker start (fail-closed, see
+// agent-oauth-token-file.ts); it never falls back to the fleet token.
+export const WORKER_OAUTH_TOKEN_FILE = cfg('WORKER_OAUTH_TOKEN_FILE') || ''
+export const WORKER_OAUTH_TOKEN_FILE_FAST = cfg('WORKER_OAUTH_TOKEN_FILE_FAST') || ''
+
 export const TELEGRAM_BOT_TOKEN = env['TELEGRAM_BOT_TOKEN'] ?? ''
 export const ALLOWED_CHAT_ID = env['ALLOWED_CHAT_ID'] ?? ''
 
@@ -166,8 +189,9 @@ export const OWNER_NAME_PLACEHOLDER = 'Owner'
 export const OWNER_NAME = env['OWNER_NAME'] ?? OWNER_NAME_PLACEHOLDER
 // Shared Google Drive folder ID the fleet writes deliverables into. Empty by
 // default (distribution-safe: no owner-specific folder is baked into a fresh
-// install's generated agent CLAUDE.md); set OWNER_DRIVE_FOLDER in .env to wire
-// the default shared drive for this install.
+// install's generated agent CLAUDE.md). The generator reads the setting through
+// the settings store (agent-scaffold.ts), where it is overrides-only: set it on
+// the Settings page, a .env line no longer counts (ENVRELAXGATE1104).
 export const OWNER_DRIVE_FOLDER = env['OWNER_DRIVE_FOLDER'] ?? ''
 export const BOT_NAME = env['BOT_NAME'] ?? 'Marveen'
 
@@ -338,7 +362,10 @@ export function resolveVoiceChannelId(raw: string | undefined, taken: VoiceChann
   const ident = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, '')
   const systemSenders = parseSystemSenderIds(taken.systemSenderIds, ident)
   const collision = (id: string): string | undefined => {
-    if (FIXED_RESERVED_AGENT_IDS.includes(id)) return 'a system id'
+    // The message layer's ids only, NOT the route names (AGENTROUTERESERVED1114): the voice channel id names a
+    // sender and has no /api/agents/<id> address, and widening this check would switch an install that already
+    // runs its voice lane under such an id back to the default on upgrade.
+    if (MESSAGE_LAYER_RESERVED_AGENT_IDS.includes(id)) return 'a system id'
     if (systemSenders.has(id)) return 'a SYSTEM_SENDER_IDS entry'
     if (id === taken.mainAgentId) return 'the main agent id'
     if (id === ident(taken.ownerName)) return "the owner's name"
@@ -369,8 +396,9 @@ export const VOICE_CHANNEL_ID_INVALID = voiceChannel.invalid
 export const VOICE_CHANNEL_DISABLED_BY = voiceChannel.disabledBy
 
 // The full reserved-id list (FLEETRESERVEDNAME1021): the fixed ids from
-// web/sanitize.ts plus the voice channel id in effect (none when the lane is
-// off). No main agent or sub-agent may take one of these.
+// web/sanitize.ts (the message layer's ids and the agents API's fixed route
+// names, AGENTROUTERESERVED1114) plus the voice channel id in effect (none when
+// the lane is off). No main agent or sub-agent may take one of these.
 export const RESERVED_AGENT_IDS: readonly string[] =
   VOICE_CHANNEL_ID === null ? FIXED_RESERVED_AGENT_IDS : [...FIXED_RESERVED_AGENT_IDS, VOICE_CHANNEL_ID]
 
@@ -428,6 +456,10 @@ export function systemdStatusUnits(serviceId: string): string[] {
 export const WEB_PORT = parseInt(env['WEB_PORT'] ?? '3420', 10)
 
 export const WEB_HOST = env['WEB_HOST'] ?? '127.0.0.1'
+
+// DOCKERHTTPS1119 (Geri's live run, 81231): first-boot writes WEB_PUBLIC_PORT into .env, not into the process
+// environment, so it is read from the file like WEB_HOST; public-access.ts publicListenerPort checks the value.
+export const WEB_PUBLIC_PORT = env['WEB_PUBLIC_PORT'] ?? ''
 
 // How long a fired scheduled task may stay busy before the watchdog calls it
 // stuck (default 45 minutes; `stuckAfterMinutes` still overrides it per task).
@@ -540,7 +572,7 @@ export const KANBAN_LABEL_COLORS_REJECTED = kanbanLabelPalette.rejected
 export const KANBAN_LABEL_COLORS_OVERFLOW = kanbanLabelPalette.overflow
 
 export const CHANNEL_PROVIDER: ChannelProviderType = getProviderType(env['CHANNEL_PROVIDER'])
-export const CHANNEL_TOKEN = getChannelToken(CHANNEL_PROVIDER, env)
+export const CHANNEL_TOKEN = getMainChannelToken(CHANNEL_PROVIDER, env)
 export const CHANNEL_CHAT_ID = getChannelChatId(CHANNEL_PROVIDER, env)
 // Where OPERATIONAL alerts go (watchdog respawns, stuck sessions, restart
 // notices). Empty = the owner chat; set it when the person who runs the
@@ -689,6 +721,17 @@ export const HEARTBEAT_CALENDAR_ID = (cfg('HEARTBEAT_CALENDAR_ID') ?? '').trim()
 // Empty EMBED_URL = use OLLAMA_URL and EMBED_DIMS 0 = no truncation, so an
 // install that sets nothing keeps exactly the previous behaviour.
 export const EMBED_URL = cfg('EMBED_URL') || OLLAMA_URL
+// Optional Bearer key for an embedding backend that sits behind auth (a gateway or hub in front of
+// an Ollama-compatible /api/embeddings). A SECRET, so it is not a registry key: never shown in or
+// written through the Settings page, and never logged. It is read from .env first, then from the
+// process environment (an installation that configures its services through the environment, such as
+// a unit file or a container, has no .env line to put it on); an EMPTY .env line does not shadow the
+// environment. Empty = no Authorization header, exactly the previous behaviour. The key belongs in
+// EMBED_API_KEY, never in EMBED_URL (that one is an ordinary, non-secret setting), and the content of EMBED_URL
+// does not appear in the embedding error log. The key is sent only to EMBED_URL, which is owner-gated on the
+// settings route, so a fleet-token caller cannot repoint it, and only over https or to a loopback host: with a key
+// set, generateEmbedding refuses a plain-http remote URL before any request (see embedUrlMayCarryKey in db.ts).
+export const EMBED_API_KEY = (env['EMBED_API_KEY'] ?? '').trim() || (process.env['EMBED_API_KEY'] ?? '').trim()
 export const EMBED_MODEL = cfg('EMBED_MODEL') ?? 'nomic-embed-text'
 const rawEmbedDims = parseInt(cfg('EMBED_DIMS') ?? '0', 10)
 export const EMBED_DIMS = Number.isFinite(rawEmbedDims) && rawEmbedDims > 0 ? rawEmbedDims : 0

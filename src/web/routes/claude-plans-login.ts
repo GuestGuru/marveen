@@ -6,7 +6,8 @@
 //   POST /api/claude-plans/login/cancel
 //   GET  /api/claude-plans/login/status -> {active, phase, error, url}
 //
-// Every route takes the owner (mayIssueCredentials): this mints a credential
+// Every route takes the owner (mayActAsOwnerOrFirstRun while the install has no plan at all yet, else
+// mayActAsOwner): this mints a credential
 // that runs the whole fleet on a subscription, so the shared bearer token alone
 // is not enough once a dashboard login exists. One more owner credential is let
 // in here, and only here (SETUPTOKENHU1023, owner decision): a full-scope device
@@ -22,21 +23,33 @@
 //
 // The token never appears in a response, an error or a log line: the only
 // place it goes is the sink below, and from there the vault.
+import { existsSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { readBody, json } from '../http-helpers.js'
 import { logger } from '../../logger.js'
-import { readClaudePlans, validatePlan, tokenSecretIdFor } from '../claude-plans.js'
+import { readClaudePlans, validatePlan, tokenSecretIdFor, CLAUDE_PLANS_PATH } from '../claude-plans.js'
+import { PROJECT_ROOT } from '../../config.js'
 import { liveProbeAuth, type AuthProbeResult } from '../claude-credentials-guard.js'
 import {
   SetupTokenLogin, launchSetupTokenRelay, DEFAULT_LOGIN_TIMEOUTS,
   type LaunchResult, type LoginErrorCode, type LoginTimeouts,
 } from '../setup-token-login.js'
 import { commitNewPlan } from './claude-plans.js'
-import { mayActAsOwner, OWNER_SESSION_REQUIRED } from './auth.js'
+import { storeClaudeCredential, noClaudeCredentialYet, claudeAuthPresent } from './onboarding.js'
+import { breaksLine } from '../../heartbeat-line.js'
+import { mayActAsOwner, mayActAsOwnerOrFirstRun, refuseOwner, OWNER_SESSION_REQUIRED } from './auth.js'
 import { getDeviceKey } from '../auth-device-keys.js'
 import type { RouteContext } from './types.js'
 
 interface PlanFields { id: string; label: string; planType: unknown; channelsAllowed: unknown }
+
+// ONBSETUPTOKEN1208: where the caught token goes, named by the start body's "target". 'plan' (also when the field is
+// absent: the Settings form, the agent card and the Bridge send none) stores a new plan through commitNewPlan.
+// 'onboarding' is the setup wizard's Claude step: the token goes where a pasted one goes (.env and the fleet token
+// file, storeClaudeCredential), the place the main agent reads it from, and no plan is made. Any other value is refused.
+type LoginTarget = 'plan' | 'onboarding'
+const LOGIN_TARGETS: readonly LoginTarget[] = ['plan', 'onboarding']
 
 interface LoginDeps {
   launch: () => LaunchResult
@@ -59,7 +72,7 @@ export function setClaudePlanLoginDepsForTest(next: Partial<LoginDeps> | null): 
 }
 
 // One login at a time on the machine.
-let active: { login: SetupTokenLogin; fields: PlanFields } | null = null
+let active: { login: SetupTokenLogin; fields: PlanFields; target: LoginTarget } | null = null
 
 const ERROR_STATUS: Record<LoginErrorCode, number> = {
   'claude-not-found': 500,
@@ -111,12 +124,69 @@ function isPairedBridgeKey(auth: RouteContext['auth']): boolean {
   return key !== null && key.scope === 'full' && typeof key.installId === 'string' && key.installId.length > 0
 }
 
+// The file vault.ts keeps its entries in (its VAULT_PATH, not exported: tests replace vault.js with a stub). Read
+// here for an entry's presence only; nothing is decrypted.
+const VAULT_FILE = join(PROJECT_ROOT, 'store', 'vault.json')
+
+// OWNERGATE4-1104 (review, Samu 69637 and 69693): the condition of the 'claude-plans-login' first-run pass. True
+// only while the install has NO plan at all yet (the first plan): no entry in store/claude-plans.json (read raw, so an
+// entry the registry would drop as invalid still counts) and no plan token in the vault (any id under the prefix
+// tokenSecretIdFor writes). Per plan was not enough: with zero users the bare token could still create a plan under
+// a NEW id, and a new plan can be the rotate target, so a sub-agent could point the fleet at its own Claude account.
+// Fail closed: a plans file or vault that exists but cannot be read, is not JSON or is not the expected shape counts
+// as holding a plan (an empty file holds nothing, as both readers treat it).
+const PLAN_TOKEN_PREFIX = tokenSecretIdFor('')
+function noPlanExistsYet(): boolean {
+  for (const [file, list] of [[CLAUDE_PLANS_PATH, (v: unknown) => v], [VAULT_FILE, (v: unknown) => (v as { entries?: unknown } | null)?.entries]] as const) {
+    let raw: string
+    try {
+      raw = readFileSync(file, 'utf-8')
+    } catch (err) {
+      // A missing file in an existing store dir is a fresh install: nothing there yet. A missing DIR is not that
+      // state (the path drifted, or the store is gone), so it counts as holding a plan: fail closed (Samu 69720).
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT' && existsSync(dirname(file))) continue
+      return false
+    }
+    if (!raw.trim()) continue
+    let entries: unknown
+    try { entries = list(JSON.parse(raw)) } catch { return false }
+    if (!Array.isArray(entries)) return false
+    if (file === CLAUDE_PLANS_PATH) {
+      if (entries.length > 0) return false
+      continue
+    }
+    if (entries.some((e) => !e || typeof e !== 'object' || String((e as { id?: unknown }).id ?? '').startsWith(PLAN_TOKEN_PREFIX))) return false
+  }
+  return true
+}
+
+// ONBSETUPTOKEN1208: the wizard's login replaces the credential the whole fleet runs on, so it takes the gate of
+// POST /api/onboarding/claude-auth, on top of the plan gate above: the first-run pass only while no Claude credential is
+// stored yet (noClaudeCredentialYet), else the owner. The plan gate alone (noPlanExistsYet) would let the bare shared
+// token in on an install that has a fleet token but no plan, and that token could then replace the fleet's.
+async function mayStoreFleetCredential(ctx: RouteContext): Promise<boolean> {
+  return (await noClaudeCredentialYet())
+    ? mayActAsOwnerOrFirstRun(ctx.auth, ctx.req, 'onboarding-claude-auth')
+    : mayActAsOwner(ctx.auth, ctx.req)
+}
+
 export async function tryHandleClaudePlansLogin(ctx: RouteContext): Promise<boolean> {
   const { req, res, path, method } = ctx
   if (!path.startsWith('/api/claude-plans/login/')) return false
 
-  if (!mayActAsOwner(ctx.auth, req) && !isPairedBridgeKey(ctx.auth)) {
-    json(res, OWNER_SESSION_REQUIRED, 403)
+  // OWNERGATE4-1104: the first Claude login of a fresh install runs before any dashboard login (FIRST_RUN_PATHS).
+  // OWNERGATE4-1104 (review, Samu 69637 and 69693): the first-run pass only while the install has no plan at all yet
+  // (noPlanExistsYet): the first plan's login. Once any plan exists, every further plan login is the owner gate (or
+  // the paired Bridge key). The condition needs no request field, so the start body is read after the gate, like
+  // every other owner route (review, Dani 69718).
+  const isStart = path === '/api/claude-plans/login/start' && method === 'POST'
+  const firstLogin = noPlanExistsYet()
+  if (!(firstLogin ? mayActAsOwnerOrFirstRun(ctx.auth, req, 'claude-plans-login') : mayActAsOwner(ctx.auth, req)) && !isPairedBridgeKey(ctx.auth)) {
+    refuseOwner(res, OWNER_SESSION_REQUIRED.error)
+    return true
+  }
+  if (!isStart && active?.target === 'onboarding' && active.login.isActive() && !(await mayStoreFleetCredential(ctx))) {
+    refuseOwner(res, OWNER_SESSION_REQUIRED.error)
     return true
   }
 
@@ -130,11 +200,31 @@ export async function tryHandleClaudePlansLogin(ctx: RouteContext): Promise<bool
     return true
   }
 
-  if (path === '/api/claude-plans/login/start' && method === 'POST') {
+  if (isStart) {
     const body = await readJson(ctx)
     if (!body) { json(res, { error: 'Invalid JSON' }, 400); return true }
+    const target: LoginTarget | null = body.target === undefined ? 'plan'
+      : LOGIN_TARGETS.find((t) => t === body.target) ?? null
+    if (!target) { json(res, { error: 'Invalid target: plan or onboarding', code: 'invalid-target' }, 400); return true }
+    if (target === 'onboarding' && !(await mayStoreFleetCredential(ctx))) {
+      refuseOwner(res, OWNER_SESSION_REQUIRED.error)
+      return true
+    }
     if (active?.login.isActive()) {
       json(res, { error: 'Another login is already in progress. Cancel it first.', code: 'busy' }, 409)
+      return true
+    }
+    if (target === 'onboarding') {
+      const login = new SetupTokenLogin(deps.launch, deps.timeouts)
+      active = { login, fields: { id: '', label: '', planType: null, channelsAllowed: null }, target }
+      const started = await login.start()
+      if (!started.ok) {
+        logger.warn({ code: started.code }, 'Claude login for the setup wizard: start failed')
+        json(res, errorPayload(started.code), ERROR_STATUS[started.code])
+        return true
+      }
+      logger.info('Claude login for the setup wizard: link ready')
+      json(res, { url: started.url })
       return true
     }
     const fields: PlanFields = {
@@ -149,13 +239,20 @@ export async function tryHandleClaudePlansLogin(ctx: RouteContext): Promise<bool
       json(res, { error: 'Invalid plan: id (letters/digits/_.- only), label, planType (personal|team) and channelsAllowed (boolean) are required', code: 'invalid-plan' }, 400)
       return true
     }
+    // K1 (ROTSLACK1111): the final write (commitNewPlan) refuses a label with a line break or a control character.
+    // Checked here too, on the raw value as POST /api/claude-plans does, so such a label is refused before the
+    // browser login and not after it (Dani 75745, Samu 75749). The value is not echoed.
+    if (typeof body.label === 'string' && breaksLine(body.label)) {
+      json(res, { error: 'Invalid plan: the label must be a single line, without control characters', code: 'invalid-label' }, 400)
+      return true
+    }
     if (readClaudePlans().some((p) => p.id === fields.id)) {
       json(res, { error: `Plan id already exists: ${fields.id}`, code: 'id-taken' }, 409)
       return true
     }
 
     const login = new SetupTokenLogin(deps.launch, deps.timeouts)
-    active = { login, fields }
+    active = { login, fields, target }
     const started = await login.start()
     if (!started.ok) {
       logger.warn({ code: started.code }, 'Claude plan login: start failed')
@@ -177,9 +274,15 @@ export async function tryHandleClaudePlansLogin(ctx: RouteContext): Promise<bool
     }
     const code = typeof body.code === 'string' ? body.code.trim() : ''
     const outcome = await current.login.submitCode(code, async (token) => {
+      // As the paste route: the install's auth state BEFORE the probe, which storeClaudeCredential's restart rule reads
+      // (Samu 92107 N1).
+      const hadAuthBefore = current.target === 'onboarding' ? await claudeAuthPresent() : false
       const probe = await deps.probe(token)
       if (probe === 'auth-rejected') {
         return { status: 400, payload: { error: 'The new token was rejected by a test call. Nothing was stored.', code: 'verify-failed' } }
+      }
+      if (current.target === 'onboarding') {
+        return storeClaudeCredential({ token, apiKey: '' }, probe === 'ok', hadAuthBefore)
       }
       const out = commitNewPlan({ ...current.fields, token })
       if (out.status !== 201) return out
@@ -190,7 +293,7 @@ export async function tryHandleClaudePlansLogin(ctx: RouteContext): Promise<bool
       json(res, errorPayload(outcome.code), ERROR_STATUS[outcome.code])
       return true
     }
-    logger.info({ id: current.fields.id, status: outcome.result.status }, 'Claude plan login: finished')
+    logger.info({ ...(current.target === 'plan' ? { id: current.fields.id } : { target: current.target }), status: outcome.result.status }, 'Claude plan login: finished')
     json(res, outcome.result.payload, outcome.result.status)
     return true
   }
