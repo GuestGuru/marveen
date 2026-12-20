@@ -30,6 +30,7 @@ import { withOwnGgIdentity } from '../gg/mcp-identity.js'
 // Rule 7 is owner-overruled here; rule 8 forbids using any token but your own.
 import { ggFleetRule7, ggFleetRule8 } from '../gg/fleet-rules.js'
 import { fleetChannelHooks, wantsFleetChannelHooks } from '../gg/fleet-channel-hooks.js'
+import { dedupeExactHookGroups } from '../gg/hook-dedupe.js' // GG fork (HOOKDEDUPE1220)
 import { shellWord } from './sanitize.js'
 import { agentTokensEnabled, dashboardTokenPathFor, ensureAgentToken, mainTokenPath } from './agent-tokens.js'
 import { agentTextLang, type AgentTextLang } from './agent-text-lang.js'
@@ -1354,6 +1355,8 @@ export function ensureAgentHooks(
     // The add pass dedupes on the command string and the timeout sync carries only the timeout, so without this an
     // existing agent would keep its gates on the CLI default "continue" forever.
     if (markFailClosedHandlers(existing)) changed = true
+    // GG fork (HOOKDEDUPE1220): collapse exact-duplicate hook groups already on disk (23 copy-gate copies, src/gg/hook-dedupe.ts).
+    if (dedupeExactHookGroups(existingHooks)) changed = true
     if (!changed) return false
   } else {
     // No hooks yet: seed from template, filtering unsafe commands before writing.
