@@ -191,7 +191,8 @@ describe('generateClaudeMd source: no shell-expanding curl payload', () => {
     const block = body.slice(blockStart, blockStart + 5 + (nextHeader > 0 ? nextHeader : rest.length))
     // GG fork: our examples send through scripts/agent-msg.sh (status + id check, retry,
     // accent gate) fed by a QUOTED heredoc, not a raw curl heredoc. Same inertness.
-    expect(block).toContain(`cat <<'EOF' | bash `)
+    // v1.56 merge: with the agent's own token file in front (MARVEEN_TOKEN_FILE=..., fleetBaseRulesTemplate).
+    expect(block).toMatch(/cat <<'EOF' \| (?:MARVEEN_TOKEN_FILE=\S+ )?bash /)
     expect(block).not.toContain('AGENT_NAME')
   })
 

@@ -118,7 +118,9 @@ function runNpmInstallStep(): { code: number; out: string; nodes: string[] } {
   let out = ''
 
   try {
-    out = execFileSync('/bin/bash', [file], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] })
+    // NODE_PATH is dropped: an inherited one makes resolve_service_node return early, so the result would depend on the caller's shell.
+    const { NODE_PATH: _nodePath, ...env } = process.env
+    out = execFileSync('/bin/bash', [file], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], env })
   } catch (e: unknown) {
     const err = e as { status?: number; stdout?: string; stderr?: string }
     code = err.status ?? -1
@@ -148,10 +150,26 @@ describe('install-macos.sh: the native module must be built for the SERVICE node
   it('installs dependencies under the same node the services will run', () => {
     const { nodes } = runNpmInstallStep()
 
-    const install = nodes.find((l) => l.startsWith('install'))
+    // INSTALLDIRTYTREE1103: the step is `npm ci` first (it never rewrites the tracked
+    // lock), `npm install` only as the fallback. Whichever installs the dependencies
+    // must run under the service node.
+    const install = nodes.find((l) => l.startsWith('ci ') || l.startsWith('install'))
 
-    expect(install, `npm install never ran; saw: ${JSON.stringify(nodes)}`).toBeDefined()
+    expect(install, `no dependency install ran; saw: ${JSON.stringify(nodes)}`).toBeDefined()
     expect(install).toContain('node22')
+  })
+
+  it('builds TypeScript under node@22 too, not the generic node on PATH', () => {
+    // 2026-11-10: the generic Homebrew `node` (25.9.0_1) aborted in dyld on a
+    // missing libsimdjson.33.dylib after a brew upgrade. node@22 was installed
+    // and npm ci/rebuild ran fine under it, but the bare `npm run build` picked
+    // the broken generic node and the install died at "typescript-build".
+    const { nodes } = runNpmInstallStep()
+
+    const build = nodes.find((l) => l.startsWith('run build'))
+
+    expect(build, `npm run build never ran; saw: ${JSON.stringify(nodes)}`).toBeDefined()
+    expect(build).toContain('node22')
   })
 
   it('completes the step without tripping the ERR trap', () => {

@@ -84,6 +84,7 @@ vi.mock('../web/agent-process.js', async () => {
     return h.startOk ? { ok: true } : { ok: false, error: 'lost the start race' }
   })
   return {
+    withTmuxBatch: (fn: () => unknown) => fn(),
     agentRunState: () => h.runState,
     agentSessionName: (n: string) => `agent-${n}`,
     restartAgentProcess: (...a: unknown[]) => h.restartAgentProcess(...a),
@@ -120,6 +121,8 @@ vi.mock('../web/agent-config.js', () => ({
   agentDir: (n: string) => join(ROOT, 'agents', n),
   readAgentModel: () => null,
   readAgentRemoteHost: () => null,
+  readAgentEngineConfig: () => ({ engine: 'claude', codexConfigDir: null }),
+  readAgentEngineConfigSafe: () => ({ engine: 'claude', codexConfigDir: null }),
 }))
 vi.mock('../web/main-transcript-root.js', () => ({ configDirFor: () => undefined }))
 vi.mock('../web/active-model.js', () => ({
@@ -127,6 +130,7 @@ vi.mock('../web/active-model.js', () => ({
   readActiveModelFromProjectDir: () => null,
   readTranscriptMtimeFromProjectDir: () => null,
   readTranscriptTailFromProjectDir: () => null,
+  readLastTurnActivityMs: () => null,
 }))
 vi.mock('../web/main-agent.js', () => ({ MAIN_CHANNELS_SESSION: 'marveen-channels' }))
 vi.mock('../notify.js', async () => {
@@ -137,7 +141,9 @@ vi.mock('../notify.js', async () => {
 vi.mock('../db.js', async () => {
   const { vi } = await import('vitest')
   h.createAgentMessage = vi.fn(() => ({ id: 1 }))
-  return { createAgentMessage: (...a: unknown[]) => h.createAgentMessage(...a) }
+  // Card 2e1a5659: the resume send reads pending rows through the drain;
+  // empty here = byte-identical legacy resume, which is what these tests measure.
+  return { createAgentMessage: (...a: unknown[]) => h.createAgentMessage(...a), getPendingMessages: () => [] }
 })
 
 const INITIAL_DELAY_MS = 270_000

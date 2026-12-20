@@ -57,6 +57,14 @@ const REGISTRATION_SURFACES = [...SEEDING_SURFACES, ...CHECKOUT_SURFACES]
 // name -> why it is allowed to be unregistered. Keep every reason concrete;
 // "misc" entries defeat the lint.
 const EXEMPT: Record<string, string> = {
+  'gate-verdict.mjs':
+    'shared library (HOOKVERDICT1202): the verdict mark the node gates leave for the launcher, loaded by the main branch of each gate; not itself a hook',
+  'gate_verdict.py':
+    'shared library (HOOKVERDICT1202): the python twin of gate-verdict.mjs, imported by the main branch of each python gate; not itself a hook',
+  'mcp-file-targets.mjs':
+    'shared library (MCPWRITEGATE1104): names the local paths of an MCP tool call, imported by db-write-gate.mjs and self-pace-gate.mjs; not itself a hook',
+  'py-inline-data.py':
+    'helper run by db-write-gate.mjs (pythonDataVerdict, /usr/bin/python3 -I -S) to decide whether a Bash command\'s python code is data (INSTRFILES1104 A); not itself a hook',
   'ledger_lib.py':
     'shared library imported by the ledger hooks; not itself a hook',
   'command_prompt.py':
@@ -94,6 +102,8 @@ const EXEMPT: Record<string, string> = {
     'agent-invoked CLI (manual Bot API fallback sender, see scripts/lib/send-telegram.sh), not a settings hook; since #1305 the progress installer no longer copies or names it',
   'channel-process-gate.py':
     'scheduled/CLI gate (--only / --notify / --json), not a settings hook: it compares the channels a session DECLARES against the plugin processes actually alive under it, which is a periodic check rather than a per-tool-call one',
+  'npm-symlink-gate.mjs':
+    'PreToolUse Bash gate (NPMSYMLINK1020), shipped ahead of its wiring: which settings it goes into is the maintainer\'s step after review. The stale-exemption check below forces this entry out the moment it is registered.',
   'mio-orszem-precheck.sh':
     'scheduler preCheck for the HOST-LOCAL marveen-io-kozosseg-orszem task (ORSICTX912): the mio community sentinel is this install\'s own and deliberately NOT seeded (a repo seed would ship it to every customer install), so its registration lives in the host ~/.claude/scheduled-tasks task-config -- outside this corpus by design. Wiring is gated on the ORSICTX912 activation order (host restart -> verify -> merge -> build+restart); the hermetic fail-direction tests are scripts/__tests__/mio-orszem-precheck.test.py.',
 }
@@ -138,8 +148,10 @@ function registrationCorpus(): string {
 const CHECKOUT_ONLY: Record<string, string> = {
   // GG fork, v1.46 merge: upstream lists the ledger trio and telegram-reply-guard.py here, but
   // the fork SEEDS them to sub-agents (src/gg/fleet-channel-hooks.ts), so the entries are stale.
-  'email-approval-gate.py':
-    'level-aware email gate for the MAIN agent (EMAILKAPU901 PR2, #1149): its docstring scopes it to sessions rooted at PROJECT_ROOT, and sub-agents keep their unconditional hard-deny (email-send-gate.mjs), behind which this gate would be a no-op',
+  // email-approval-gate.py REMOVED (f2ccb0bb): the owner-approved per-agent send
+  // exception now binds this gate into a sub-agent's own settings (the scaffold
+  // seeds it when a grant is enabled), so it is on a seeding surface and this
+  // exemption is stale by the guard's own rule.
   'inbox-drain.py':
     'main-agent inbox PULL (#506): sub-agents are fed by the message router\'s tmux-push path, and draining them here too would double-deliver (docstring: "Main-agent ONLY")',
   'ledger-turn-failure.py':

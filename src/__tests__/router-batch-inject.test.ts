@@ -4,6 +4,8 @@
 // announced cap); with it off, the serial path is unchanged.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
+vi.mock('../web/delivery-progress-runtime.js', () => ({ scheduleDeliveryProgressCheck: vi.fn() }))
+
 const mockGetPendingMessages = vi.fn()
 const mockMarkDelivered = vi.fn((..._a: unknown[]) => true)
 const mockMarkFailed = vi.fn((..._a: unknown[]) => true)
@@ -56,6 +58,7 @@ vi.mock('../web/agent-config.js', () => ({
   readAgentChannelProvider: () => null,
 }))
 vi.mock('../web/agent-process.js', () => ({
+  withTmuxBatch: (fn: () => unknown) => fn(),
   clearFeedbackModalAndRecheck: () => false,
   agentSessionName: (name: string) => `agent-${name}`,
   isSessionReadyForPrompt: vi.fn(async () => true),
@@ -72,7 +75,7 @@ vi.mock('../web/agent-message-wrap.js', async (importOriginal) => {
   const real = await importOriginal<typeof import('../web/agent-message-wrap.js')>()
   return {
     ...real,
-    classifyAgentMessage: (from: string) => {
+    classifyAgentMessage: ({ from_agent: from }: { from_agent: string }) => {
       if (from === 'telegram-coordinator') return { category: 'channel-inbound', safeFrom: from }
       if (from === 'stranger') return { category: 'untrusted', safeFrom: from }
       return { category: 'trusted-peer', safeFrom: from }

@@ -22,6 +22,33 @@ AUDIT = os.path.join(ROOT, "scripts", "kapu-fp-audit.py")
 failures = []
 
 
+class store_dir:
+    """A temp install root whose store/ the gate writes into (v1.56 merge).
+
+    Upstream ENVRELAXGATE1104 removed the OUTGOING_COPY_GATE_RULES override: the gate
+    derives its store from its OWN file location. So the test gives the gate a temp
+    root (scripts/hooks and scripts/lib are symlinks to the real ones) and yields root/store.
+    """
+
+    def __enter__(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        root = self._tmp.name
+        os.makedirs(os.path.join(root, "scripts"))
+        os.symlink(os.path.join(ROOT, "scripts", "hooks"), os.path.join(root, "scripts", "hooks"))
+        os.symlink(os.path.join(ROOT, "scripts", "lib"), os.path.join(root, "scripts", "lib"))
+        store = os.path.join(root, "store")
+        os.makedirs(store)
+        return store
+
+    def __exit__(self, *exc):
+        self._tmp.cleanup()
+        return False
+
+
+def gate_for(store):
+    return os.path.join(os.path.dirname(store), "scripts", "hooks", "outgoing-copy-gate.py")
+
+
 def check(name, cond, detail=""):
     if cond:
         print(f"  ok   {name}")
@@ -33,13 +60,12 @@ def check(name, cond, detail=""):
 def run_telegram(store, text):
     """One Telegram reply through the gate. Returns (exit_code, stderr)."""
     env = dict(os.environ)
-    # The gate derives every store path from the rules file's directory.
-    env["OUTGOING_COPY_GATE_RULES"] = os.path.join(store, "outgoing-copy-gate-rules.json")
+    # The gate derives every store path from its own file location (store_dir above).
     payload = json.dumps({
         "tool_name": "mcp__plugin_telegram_telegram__reply",
         "tool_input": {"chat_id": "1", "text": text},
     })
-    p = subprocess.run([sys.executable, GATE], input=payload, env=env,
+    p = subprocess.run([sys.executable, gate_for(store)], input=payload, env=env,
                        capture_output=True, text=True)
     return p.returncode, p.stderr
 
@@ -47,11 +73,10 @@ def run_telegram(store, text):
 def run_check_file(store, text):
     """The CLI route (--check-file), the morning briefing's path. (exit, stderr)."""
     env = dict(os.environ)
-    env["OUTGOING_COPY_GATE_RULES"] = os.path.join(store, "outgoing-copy-gate-rules.json")
     path = os.path.join(store, "szoveg.txt")
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(text)
-    p = subprocess.run([sys.executable, GATE, "--check-file", path], env=env,
+    p = subprocess.run([sys.executable, gate_for(store), "--check-file", path], env=env,
                        capture_output=True, text=True)
     return p.returncode, p.stderr
 
@@ -73,7 +98,7 @@ REPHRASED = "A hétfői megbeszélésen elhangzott, hogy a bizonylat késik, és
 NO_WORDS = "A hétfői egyeztetésen a kolléga elmondta \u2014 és ezt kérték \u2014 hogy a számla késik."
 
 print("1. a tiltas bekerul a naploba, a szavakkal egyutt")
-with tempfile.TemporaryDirectory() as store:
+with store_dir() as store:
     code, err = run_telegram(store, BAD)
     rows = ledger(store)
     blocks = [r for r in rows if r.get("esemeny") == "tiltas"]
@@ -83,7 +108,7 @@ with tempfile.TemporaryDirectory() as store:
           f"(szavak={blocks[0].get('szavak') if blocks else None})")
 
 print("2. ekezet-potlas utan a kimenet 'javitva' -- ez VALODI talalat, nem hamis pozitiv")
-with tempfile.TemporaryDirectory() as store:
+with store_dir() as store:
     run_telegram(store, BAD)
     code, _ = run_telegram(store, FIXED)
     res = [r for r in ledger(store) if r.get("esemeny") == "feloldas"]
@@ -95,7 +120,7 @@ with tempfile.TemporaryDirectory() as store:
     check("minden szo 'javitva'", verdicts == {"javitva"}, f"(verdiktek={verdicts})")
 
 print("3. ha a szo ELTUNIK mindket alakban, az HAMIS POZITIV GYANU")
-with tempfile.TemporaryDirectory() as store:
+with store_dir() as store:
     run_telegram(store, BAD)
     run_telegram(store, REPHRASED)
     res = [r for r in ledger(store) if r.get("esemeny") == "feloldas"]
@@ -105,7 +130,7 @@ with tempfile.TemporaryDirectory() as store:
           isinstance((res[0].get("magyarnak_latszott") if res else None), dict))
 
 print("4. a nevezo is megvan: az osszesito a tiltasok szamat is kiirja")
-with tempfile.TemporaryDirectory() as store:
+with store_dir() as store:
     run_telegram(store, BAD)
     run_telegram(store, REPHRASED)
     p = subprocess.run([sys.executable, AUDIT, "--napok", "0",
@@ -117,7 +142,7 @@ with tempfile.TemporaryDirectory() as store:
     check("kimondja, hogy gyanu es nem itelet", "gyanu, nem itelet" in p.stdout, p.stdout[:200])
 
 print("5. negativ kontroll: tiltas nelkul nem keletkezik feloldas-sor")
-with tempfile.TemporaryDirectory() as store:
+with store_dir() as store:
     code, _ = run_telegram(store, FIXED)
     rows = ledger(store)
     check("a tiszta szoveg atment", code == 0, f"(exit={code})")
@@ -129,7 +154,7 @@ print("6. a CLI-ut (--check-file) NAPLOSORT ir, de pending-et NEM nyit")
 # A ket fel kulon itelet ala esik: a naplosor (a NEVEZO) hianyzott, az utokovetes
 # viszont ezen az uton szerkezetileg ertelmetlen -- nincs "kovetkezo szoveg
 # ugyanazon a toolon", a folyamat kilep.
-with tempfile.TemporaryDirectory() as store:
+with store_dir() as store:
     code, err = run_check_file(store, BAD)
     rows = ledger(store)
     blocks = [r for r in rows if r.get("esemeny") == "tiltas"]
@@ -147,7 +172,7 @@ with tempfile.TemporaryDirectory() as store:
           not os.path.exists(os.path.join(store, "outgoing-copy-gate-pending.json")))
 
 print("7. az osszesito a CLI-sort NEM szamolja nyitott hatraleknak")
-with tempfile.TemporaryDirectory() as store:
+with store_dir() as store:
     run_telegram(store, BAD)        # hook-ut: ez valoban nyitva marad
     run_check_file(store, BAD)      # CLI-ut: ez soha nem zarhato le
     p = subprocess.run([sys.executable, AUDIT, "--napok", "0",
@@ -159,7 +184,7 @@ with tempfile.TemporaryDirectory() as store:
     check("egyet utokovethetetlennek", "1 utokovethetetlen" in p.stdout, p.stdout[:200])
 
 print("8. visszafele kompatibilitas: a mezo NELKULI regi sor hook-sor, tehat nyitott")
-with tempfile.TemporaryDirectory() as store:
+with store_dir() as store:
     path = os.path.join(store, "regi.jsonl")
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(json.dumps({"esemeny": "tiltas", "tool": "send_email",
@@ -176,7 +201,7 @@ print("9. a szolista NELKULI tiltas nem allithatja magarol, hogy feloldhato")
 # tehat pending sem nyilik ra -- megis `true`-t hordozott, es az osszesito nyitott
 # hatraleknak szamolta. Ugyanaz a felrecimkezes, amit a CLI-ut kapcsan javitottunk,
 # csak egy masik ajton. Az elo naplon merve: nyolc tiltasbol HAT ilyen.
-with tempfile.TemporaryDirectory() as store:
+with store_dir() as store:
     code, err = run_telegram(store, NO_WORDS)
     rows = ledger(store)
     blocks = [r for r in rows if r.get("esemeny") == "tiltas"]

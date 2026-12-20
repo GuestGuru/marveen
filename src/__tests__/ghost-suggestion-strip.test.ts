@@ -175,7 +175,7 @@ describe('isSessionReadyForPrompt wiring (dim-ghost tolerant idle)', () => {
     // typing-vs-idle-box is decided through the dim-ghost-tolerant path, which
     // scrapes the GHOST-STRIPPED captureParkedInputView (so the dim
     // example-suggestion never reads as parked):
-    expect(fn).toContain('captureParkedInputView(session, host)')
+    expect(fn).toContain('captureParkedInputViewAsync(session, host)')
     expect(fn).toMatch(/idleOrGhost\((?:first|second)\)/)
     // context-saturation is scanned on the PLAIN capture (a dim banner cannot be
     // masked -> the refusal stays robust), and BOTH samples go through the one
@@ -183,11 +183,30 @@ describe('isSessionReadyForPrompt wiring (dim-ghost tolerant idle)', () => {
     // it on either side would silence a working agent whose mis-tagged model id
     // made the CLI print "100% context used" at ~179k of a ~1M window, while
     // bypassing it would re-open the gate to a genuinely wedged pane.
-    expect(fn).toContain('capturePane(session, host)')
+    expect(fn).toContain('capturePaneAsync(session, host)')
     expect(fn).toMatch(/saturationRefusesDispatch\(first, session\)/)
     expect(fn).toMatch(/saturationRefusesDispatch\(second, session\)/)
     // The raw scan must NOT be reachable here any more: it is the shape that
     // ignores both the override and the hard-error arm.
     expect(fn).not.toMatch(/paneShowsContextSaturation\((?:first|second)\)/)
+  })
+})
+
+// 2026-12-07: after an API error Claude Code shows a dim "Resend your message
+// to try again" hint in the EMPTY box, with the cursor painted in reverse video
+// over its first letter. The janitor read that lone "R" as a parked input,
+// "rescued" it and cleared the box. The cursor cell over a ghost must drop too.
+describe('stripGhostSuggestion: reverse-video cursor over a dim hint', () => {
+  const box = (inner: string) =>
+    `${ESC}[39m❯${NBSP}${inner}\n────────\n  Opus 5.5 | ctx 85%\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n`
+  it('drops the cursor letter of a dim placeholder', () => {
+    const pane = box(`${ESC}[7mR${ESC}[0;2mesend${ESC}[0m ${ESC}[2myour${ESC}[0m ${ESC}[2mmessage${ESC}[0m`)
+    const out = stripGhostSuggestion(pane)
+    expect(out.split('\n')[0].trimEnd()).toBe('❯')
+    expect(parkedInputText(out) ?? '').not.toContain('R')
+  })
+  it('keeps a reverse cursor cell over real typed text', () => {
+    expect(stripGhostSuggestion(`❯ hel${ESC}[7ml${ESC}[0mo`)).toBe('❯ hello')
+    expect(stripGhostSuggestion(`❯ R${ESC}[7m ${ESC}[0m`)).toBe('❯ R ')
   })
 })

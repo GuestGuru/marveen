@@ -58,10 +58,12 @@ DEFAULT_NON_DISABLEABLE = frozenset({
     "second-reviewer-gate",
     # egress, provenance, credentials, destructive commands
     "egress-gate",
+    "woo-webhook-egress-gate",  # a shop webhook is a standing export of customer data
     "provenance-gate",
     "digest-provenance-gate",
     "credential-gate",
     "destructive-gate",
+    "npm-symlink-gate",         # no package install through a symlinked node_modules (NPMSYMLINK1020)
     "shell-rescan-guard",       # a Bash command whose own text the shell would re-scan
     "secret-gate",
     "sender-role-gate",
@@ -72,10 +74,13 @@ DEFAULT_NON_DISABLEABLE = frozenset({
     "fleet-memory-gate",
     "self-pace-gate",
     "db-write-gate",                 # security tables, DB file, gate wiring (APPROVALDBGATE1030)
+    "mxd-path-gate",                 # mxd run dir, MXD env, gromzo entry points (MXDAGENTSOCKID1106)
+    "repl-code-gate",                # Code Mode REPL on a Claude Code version without a seal measurement (CODEMODEFLAG1119)
     "staleness-guard",
     # reply enforcement and channel ownership
     "telegram-reply-guard",
     "channel-reply-guard",
+    "googlechat-thread-guard",       # a Google Chat reply that would open a new thread (PELENKAGCHAT1113)
     "channel-process-gate",
     "child-claude-channel-guard",
     # fleet control (KILLSWITCH1022): the red button must not be env-disabled

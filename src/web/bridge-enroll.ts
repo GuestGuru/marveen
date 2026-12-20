@@ -37,6 +37,7 @@ import {
 } from '../remote-enroll-core.js'
 import { enrollAuthorizedKey, removeEnrolledKey, type EnrollResult } from '../remote-enroll-fs.js'
 import { mintBridgeDeviceKey } from './auth-device-keys.js'
+import { bridgeListenLimit } from '../bridge-listen-limit.js'
 
 export { RemoteEnrollError }
 
@@ -59,6 +60,8 @@ export interface BridgeEnrollDeps {
   keyscan: () => Promise<string | null>
   /** File reader for the host-key candidate paths. */
   readFile: (path: string) => string | null
+  /** What `sshd -V` printed, for the listen-limit decision; the real sshd when left out. */
+  sshdVersionText?: () => Promise<string | null>
 }
 
 export interface BridgeEnrollOutcome {
@@ -123,14 +126,26 @@ export function isTailnetIPv4(addr: string): boolean {
   return second >= 64 && second <= 127
 }
 
+/** True for a ZeroTier virtual interface name. Unlike Tailscale, ZeroTier has
+ * no fixed, dedicated IP range -- its auto-assign pool is an ordinary RFC1918
+ * /24 (eg the elvis-marveen network measured 2026-11-03: 10.76.163.0/24),
+ * indistinguishable by address alone from a real LAN, so address shape can't
+ * identify it. The interface name can: the ZeroTier driver always names the
+ * device "zt" + a lowercase alphanumeric id (Linux eg "ztdiyqolon"), a
+ * pattern no real LAN NIC or other VPN interface uses. */
+export function isZeroTierIfaceName(name: string): boolean {
+  return /^zt[0-9a-z]{6,}$/i.test(name)
+}
+
 /** Pick the default enroll host from an interface map. The Bridge exists for
  * REMOTE access, so a LAN address is a structurally wrong default: the first
  * non-loopback IPv4 in interface order used to win (BRIDGEHOST1: en0's
  * 192.168.x beat utun4's tailnet address, and the bundle died the moment the
  * laptop left the home network). Prefer the first tailnet (CGNAT) address
- * when one exists; otherwise keep the pre-existing first-IPv4 behavior so
- * hosts without Tailscale see no change. Pure over the interface map so the
- * order-sensitive cases are unit-testable. */
+ * when one exists, in any interface; else the first IPv4 on a ZeroTier
+ * interface; else the pre-existing first-IPv4 behavior, so hosts without
+ * either VPN see no change. Pure over
+ * the interface map so the order-sensitive cases are unit-testable. */
 export interface EnrollIfaceInfo {
   address: string
   family: string | number
@@ -140,21 +155,30 @@ export interface EnrollIfaceInfo {
 export function selectEnrollHost(
   ifaces: Record<string, EnrollIfaceInfo[] | undefined>,
 ): string | null {
+  // Three tiers, each the first match in interface order: tailnet, then
+  // ZeroTier, then any IPv4. The tailnet MUST win over ZeroTier regardless of
+  // order: interface order follows device creation and can flip between
+  // reboots, and a Bridge device on the tailnet but not on that ZeroTier
+  // network would get an unreachable bundle (the BRIDGEHOST1 failure). So a
+  // host with Tailscale sees exactly the pre-ZeroTier behavior.
+  let zerotierAddr: string | null = null
   let first: string | null = null
   for (const name of Object.keys(ifaces)) {
+    const zerotier = isZeroTierIfaceName(name)
     for (const info of ifaces[name] ?? []) {
       const family = info.family as string | number
       if ((family === 'IPv4' || family === 4) && !info.internal) {
         if (isTailnetIPv4(info.address)) return info.address
+        if (zerotier && zerotierAddr === null) zerotierAddr = info.address
         if (first === null) first = info.address
       }
     }
   }
-  return first
+  return zerotierAddr ?? first
 }
 
-/** Best-effort default host of this machine: tailnet-preferred, else the
- * first non-loopback IPv4. */
+/** Best-effort default host of this machine: tailnet/ZeroTier-preferred,
+ * else the first non-loopback IPv4. */
 function primaryIPv4(): string | null {
   return selectEnrollHost(networkInterfaces())
 }
@@ -180,13 +204,18 @@ export async function bridgeEnroll(
     )
   }
 
+  const listen = await bridgeListenLimit(deps.sshdVersionText)
   const enrollResult = await enrollAuthorizedKey({
     sshDir: deps.sshDir,
     // permitopen must target the actual dashboard port, not a hardcoded 3420
     // (INSTUX1) -- the tunnel opens exactly this endpoint.
-    restrictedLine: buildRestrictedLine(parsed, WEB_PORT),
+    restrictedLine: buildRestrictedLine(parsed, WEB_PORT, listen.listenLimit),
     installId: parsed.installId,
   })
+  if (listen.warning !== null) {
+    logger.warn(listen.warning)
+    enrollResult.warnings.push(listen.warning)
+  }
 
   // Replace-by-id on the device-key side too: a re-paired device must not
   // keep its previous (possibly lost) key alive.

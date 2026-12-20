@@ -39,6 +39,9 @@
  */
 
 import { join } from 'node:path'
+// v1.56 merge: the python twin of the one gate-command builder (fail-closed, gate-run.sh launcher, -I -S).
+// Called at hook-build time only, so the import cycle with agent-scaffold.ts is harmless.
+import { pythonHookCommand } from '../web/agent-scaffold.js'
 
 /**
  * Wrap a hook script the way the shipped template does: if the file is missing
@@ -50,7 +53,9 @@ import { join } from 'node:path'
  * hook-registration guard's basename matching still recognises the command.
  */
 function failOpen(script: string): string {
-  return `bash -c '[ -f ${script} ] && exec python3 ${script}; exit 0'`
+  // v1.56 merge: `-I -S` like every shipped python hook (upstream hooks-isolated-python); without it
+  // upstream's legacy-command upgrade and this merge kept rewriting each other on every start.
+  return `bash -c '[ -f ${script} ] && exec python3 -I -S ${script}; exit 0'`
 }
 
 /**
@@ -65,6 +70,9 @@ function failOpen(script: string): string {
  * on the e-mail tools, and on the channel reply tool, and those are distinct
  * matcher expressions in the harness.
  */
+/** The three ways a sub-agent's text goes out: a curl in Bash, the e-mail tools, the channel reply tool. */
+export const GG_COPY_GATE_MATCHER = '^(?:Bash|.*send_email.*|mcp__plugin_telegram_telegram__reply)$'
+
 export function fleetChannelHooks(projectRoot: string): Record<string, unknown> {
   const h = (name: string) => failOpen(join(projectRoot, 'scripts', 'hooks', name))
   const gate = h('outgoing-copy-gate.py')
@@ -81,13 +89,14 @@ export function fleetChannelHooks(projectRoot: string): Record<string, unknown> 
     ],
     PreToolUse: [
       // Átemelő mentés: blokkoló interpreter-ellenőrzés, nem fail-open wrapper.
-      { matcher: '.*brain_save$', hooks: [{ type: 'command', command: `command -v python3 >/dev/null 2>&1 || exit 2; python3 "${join(projectRoot, 'scripts', 'hooks', 'brain-promotion-save-gate.py')}"`, timeout: 10 }] },
-      { matcher: 'Bash', hooks: [{ type: 'command', command: gate, timeout: 15 }] },
-      { matcher: '.*send_email.*', hooks: [{ type: 'command', command: gate, timeout: 15 }] },
-      {
-        matcher: 'mcp__plugin_telegram_telegram__reply',
-        hooks: [{ type: 'command', command: gate, timeout: 15 }],
-      },
+      // v1.56 merge: the same fail-closed form as every gate (a crash or a timeout blocks, not only exit 2).
+      { matcher: '.*brain_save$', hooks: [{ type: 'command', command: pythonHookCommand(join(projectRoot, 'scripts', 'hooks', 'brain-promotion-save-gate.py'), [], 10), timeout: 10, onFailure: 'block' }] },
+      // v1.56 merge: ONE entry with an anchored alternation for the three ways out. Three entries with the same
+      // script do not survive upstream's hook upgrades (upgradeLegacyHookCommands / syncHookMatchers key on the
+      // script and its command set): every start folded them onto the LAST matcher and re-added the other two.
+      // Measured 2026-12-20, read-only, on all six live sub-agents: 23 copy-gate entries each, every one on the
+      // telegram reply matcher, none on Bash or send_email -- so a curl or an e-mail went out unchecked.
+      { matcher: GG_COPY_GATE_MATCHER, hooks: [{ type: 'command', command: gate, timeout: 15 }] },
     ],
     Stop: [
       { matcher: '*', hooks: [{ type: 'command', command: h('telegram-reply-guard.py'), timeout: 10 }] },

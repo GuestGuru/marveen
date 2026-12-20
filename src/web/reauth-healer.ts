@@ -6,7 +6,7 @@ import { MAIN_AGENT_ID, PROJECT_ROOT, RESPAWN_ENABLED, APP_TZ } from '../config.
 import { resolveFromPath } from '../platform.js'
 import { agentConfigRoot, listAgentNames } from './agent-config.js'
 import { resolveOauthTokenFileSetting } from './agent-oauth-token-file.js'
-import { isAgentRunning, capturePane, startAgentProcess } from './agent-process.js'
+import { withTmuxBatch, tmuxBatchListSessionsFailed, isAgentRunning, capturePane, startAgentProcess, restartAgentProcess } from './agent-process.js'
 import { isRestartInFlight } from './restart-lock.js'
 import { quarantineFleetTokenIfDead } from './claude-credentials-guard.js'
 import { resolveAgentSession } from './channel-mcp-reconnect.js'
@@ -16,6 +16,7 @@ import { loginSequence, literalKeyArgs, specialKeyArgs } from './tmux-keys.js'
 import { withSessionSendLock } from './session-send-lock.js'
 import { exactTmuxTarget } from '../tmux-target.js'
 import { whileNotFrozen } from './fleet-freeze.js'
+import { mainLaunchedOnKey } from './main-auth.js'
 
 // Autonomous re-auth healer (Adam stability-fix #1, scoped 2026-06-03).
 //
@@ -81,6 +82,13 @@ export interface ReauthHealerInput {
    * process re-reads the (presumably still valid) file.
    */
   usesOwnTokenFile?: boolean
+  /**
+   * TOKENSWAPRESTART1123 (a): the sub-agent authenticates from the SHARED fleet token file
+   * (agentUsesFleetToken). Its credential is the file, read at launch: a /login would point the session away from it,
+   * and the heal after a token swap is a fresh process that reads the file again. So: no /login, a restart instead,
+   * but only once the fleet token itself has passed its live probe (checkSession).
+   */
+  usesFleetToken?: boolean
   prev: ReauthHealerState
   nowMs: number
 }
@@ -95,6 +103,7 @@ export interface ReauthHealerDecision {
   fireNow: boolean
   sendKeys: boolean   // best-effort autonomous /login (sub-agents only)
   restartAgent: boolean // first-run-gate heal: restart the sub-agent (re-seeds the onboarding flag)
+  restartFleetAgent: boolean // fleet-token sub-agent: restart it once the fleet token probes healthy (TOKENSWAPRESTART1123)
   restartMain: boolean // GAP 1 landed: a dead-token main respawn now legitimately fixes it (main only)
   escalate: boolean   // notify.sh alert to the owner
   next: ReauthHealerState
@@ -110,11 +119,11 @@ export const NO_REAUTH_STATE: ReauthHealerState = { consecutiveDead: 0, lastActi
  * into the session every tick) and never fires for the main agent.
  */
 export function decideReauthAction(input: ReauthHealerInput, t: ReauthHealerThresholds): ReauthHealerDecision {
-  const { isDeadToken, sessionAlive, isMain, canInteractiveLogin, isFirstRunGate, usesOwnTokenFile, prev, nowMs } = input
+  const { isDeadToken, sessionAlive, isMain, canInteractiveLogin, isFirstRunGate, usesOwnTokenFile, usesFleetToken, prev, nowMs } = input
 
   // Clean / not-applicable: end the spell, allow a fresh alert next time.
   if (!isDeadToken || !sessionAlive) {
-    return { fireNow: false, sendKeys: false, restartAgent: false, restartMain: false, escalate: false, next: NO_REAUTH_STATE }
+    return { fireNow: false, sendKeys: false, restartAgent: false, restartFleetAgent: false, restartMain: false, escalate: false, next: NO_REAUTH_STATE }
   }
 
   const consecutiveDead = prev.consecutiveDead + 1
@@ -130,10 +139,14 @@ export function decideReauthAction(input: ReauthHealerInput, t: ReauthHealerThre
     // browser OAuth flow on a valid credential. NEVER for an agent that
     // authenticates from its own setup-token file: /login would replace the
     // session's credential with a new interactive one, overriding the file.
-    sendKeys: fireNow && !isMain && canInteractiveLogin && isFirstRunGate !== true && usesOwnTokenFile !== true,
+    // NEVER for a fleet-token agent either: its heal is the restart below (TOKENSWAPRESTART1123).
+    sendKeys: fireNow && !isMain && canInteractiveLogin && isFirstRunGate !== true && usesOwnTokenFile !== true && usesFleetToken !== true,
     // First-run gate on a sub-agent: a restart heals it (startAgentProcess runs
     // ensureSharedClaudeOnboarded first). Works headless -- no browser step.
     restartAgent: fireNow && !isMain && isFirstRunGate === true,
+    // A fleet-token sub-agent with a dead session token (typically: the fleet token was swapped while it ran): a
+    // fresh process re-reads the file. The caller restarts only after the fleet token passes its live probe.
+    restartFleetAgent: fireNow && !isMain && usesFleetToken === true && isFirstRunGate !== true,
     // Main agent, genuine dead-token (not first-run gate): once GAP 1 lands, the
     // main session authenticates from the long-lived fleet setup-token via an
     // isolated CLAUDE_CONFIG_DIR, so a fresh process either picks the still-good
@@ -231,15 +244,21 @@ export interface QuietSuppressedEntry {
   tokenFileInvalid?: boolean
   /** ...and the session sits on the first-run gate: the heal there is a restart, not a token refresh and not a /login. */
   firstRunGate?: boolean
+  /** MAINAUTH1107: the main agent runs on an API key: the failure is the key's (invalid, revoked, out of credit). */
+  apiKey?: boolean
 }
 
 const quietSuppressed = new Map<string, QuietSuppressedEntry>()
 
-export function buildEscalationMessage(label: string, reason: string, consecutiveDead: number, usesOwnTokenFile = false, tokenFileInvalid = false, firstRunGate = false): string {
+export function buildEscalationMessage(label: string, reason: string, consecutiveDead: number, usesOwnTokenFile = false, tokenFileInvalid = false, firstRunGate = false, apiKey = false): string {
   // Dynamic duration: consecutiveDead probes at PROBE_INTERVAL_MS each. On a
   // re-alert (after the 30min cooldown, still dead) this grows past the initial
   // ~9min, so a hardcoded value would lie -- compute it from the probe count.
   const approxMin = Math.round((consecutiveDead * PROBE_INTERVAL_MS) / 60_000)
+  // MAINAUTH1107: on an API key the OAuth wording and the /login advice are both wrong, and a restart does not help.
+  if (apiKey) {
+    return `🔐 A(z) ${label} ágens API-kulccsal fut, és a kulcs hibát ad (${reason}) több mint ~${approxMin} perce. Nézd meg a kulcsot és az egyenleget az Anthropic Console-ban, vagy a dashboardon állítsd a fő ügynök hitelesítését előfizetésre. Újraindítás ezen nem segít, ezért nem indítom újra.`
+  }
   const head = `🔐 A(z) ${label} ágens halott OAuth tokent jelez (${reason}) több mint ~${approxMin} perce.`
   // An agent with its own oauthTokenFile: a /login would replace the credential the file provides.
   // First-run gate on a token-file agent: the restart the healer starts is the heal. No token refresh, no manual /login.
@@ -258,9 +277,10 @@ export function buildEscalationMessage(label: string, reason: string, consecutiv
 export function buildQuietSummaryMessage(entries: QuietSuppressedEntry[]): string {
   const lines = entries.map((e) => {
     const approxMin = Math.round((e.consecutiveDead * PROBE_INTERVAL_MS) / 60_000)
+    if (e.apiKey) return `• ${e.label}: ${e.reason} (~${approxMin} perce), API-kulcs: nézd meg a kulcsot és az egyenleget az Anthropic Console-ban`
     return `• ${e.label}: ${e.reason} (~${approxMin} perce)${e.usesOwnTokenFile ? (e.firstRunGate ? `, első indítási képernyő: újraindítom az ügynököt; ha ezután is itt akad el, indítsd újra kézzel${e.tokenFileInvalid ? '; hibás oauthTokenFile beállítás: javítsd az agent-config.json-t' : ''}` : e.tokenFileInvalid ? ', hibás oauthTokenFile beállítás: javítsd az agent-config.json-t' : ', saját token-fájl: frissítsd a fájlt és indítsd újra') : ''}`
   })
-  const needsLogin = entries.some((e) => !e.usesOwnTokenFile)
+  const needsLogin = entries.some((e) => !e.usesOwnTokenFile && !e.apiKey)
   return [
     `🔐 Reggeli token-összegzés: az éjszakai csendes sáv (${QUIET_START_HOUR}:00-0${QUIET_END_HOUR}:00) alatt elnyomott riasztások. MOST IS halott tokent jelez:`,
     ...lines,
@@ -284,7 +304,7 @@ export function routeEscalation(
     logger.warn({ label: entry.label, session: entry.session, reason: entry.reason }, 'reauth-healer: dead token escalation suppressed (quiet hours), queued for morning summary')
     return
   }
-  notify(buildEscalationMessage(entry.label, entry.reason, entry.consecutiveDead, entry.usesOwnTokenFile === true, entry.tokenFileInvalid === true, entry.firstRunGate === true))
+  notify(buildEscalationMessage(entry.label, entry.reason, entry.consecutiveDead, entry.usesOwnTokenFile === true, entry.tokenFileInvalid === true, entry.firstRunGate === true, entry.apiKey === true))
 }
 
 /**
@@ -389,6 +409,7 @@ export interface SessionEvalInput {
   sessionAlive: boolean
   canInteractiveLogin: boolean
   isFirstRunGate: boolean
+  usesFleetToken?: boolean
   prev: ReauthHealerState
   nowMs: number
 }
@@ -409,6 +430,7 @@ export function evaluateSession(input: SessionEvalInput, t: ReauthHealerThreshol
       canInteractiveLogin: input.canInteractiveLogin,
       isFirstRunGate: input.isFirstRunGate,
       usesOwnTokenFile: signals.usesOwnTokenFile,
+      usesFleetToken: !input.isMain && input.usesFleetToken === true,
       prev: input.prev,
       nowMs: input.nowMs,
     },
@@ -446,7 +468,7 @@ export function checkSession(label: string, session: string, isMain: boolean, qu
   // an agent without the field is byte-identical to before.
   // The main agent is never /login-healed here (isMain gates every branch), so evaluateSession skips the disk read for it.
   const { decision, tokenFileState, usesOwnTokenFile, escalationHint } = evaluateSession(
-    { label, isMain, isDeadToken: reauth.needsReauth, sessionAlive, canInteractiveLogin: hostCanInteractiveLogin(), isFirstRunGate, prev, nowMs: Date.now() },
+    { label, isMain, isDeadToken: reauth.needsReauth, sessionAlive, canInteractiveLogin: hostCanInteractiveLogin(), isFirstRunGate, usesFleetToken: !isMain && agentUsesFleetTokenNow(label), prev, nowMs: Date.now() },
     { threshold: DEAD_PROBE_THRESHOLD, cooldownMs: ESCALATION_COOLDOWN_MS },
   )
 
@@ -479,10 +501,13 @@ export function checkSession(label: string, session: string, isMain: boolean, qu
     logger.warn({ label, session, reason: reauth.reason }, 'reauth-healer: first-run gate on live sub-agent -- restarting it (re-seeds hasCompletedOnboarding)')
     void restartFirstRunGatedAgent(label, session)
   }
+  // MAINAUTH1107: a main agent on an API key fails on the KEY: the fleet-token probe would judge the wrong credential,
+  // and a restart re-launches on the same key (a restart loop that heals nothing). The owner gets a key message.
+  const mainOnKey = isMain && !isFirstRunGate && mainLaunchedOnKey()
   if (decision.escalate) {
-    logger.error({ label, session, reason: reauth.reason, quiet }, 'reauth-healer: dead OAuth token on live session -- escalating to owner')
+    logger.error({ label, session, reason: reauth.reason, quiet, mainOnKey }, mainOnKey ? 'reauth-healer: the main agent\'s API key fails on a live session -- escalating to owner' : 'reauth-healer: dead OAuth token on live session -- escalating to owner')
     routeEscalation(
-      { session, label, reason: reauth.reason ?? 'auth failure', consecutiveDead: decision.next.consecutiveDead, ...escalationHint },
+      { session, label, reason: reauth.reason ?? 'auth failure', consecutiveDead: decision.next.consecutiveDead, ...escalationHint, ...(mainOnKey ? { apiKey: true } : {}) },
       quiet,
       sendNotify,
     )
@@ -493,10 +518,13 @@ export function checkSession(label: string, session: string, isMain: boolean, qu
     // creds), and a manual delete would be undone by the boot sync. Cadence is
     // bounded by the escalation cooldown. Skipped for the first-run gate: the
     // credential there is typically fine.
-    if (!isFirstRunGate) {
+    if (!isFirstRunGate && !mainOnKey) {
       quarantineFleetTokenIfDead()
         .then((r) => {
           if (r !== 'no-token') logger.warn({ label, result: r }, 'reauth-healer: fleet-token liveness check')
+          // TOKENSWAPRESTART1123 (a): a fleet-token sub-agent is restarted only when the fleet token itself is
+          // healthy; a quarantined or unproven token would just bring the agent back on a dead credential.
+          if (decision.restartFleetAgent && r === 'healthy') void restartFleetTokenAgent(label)
           // Restart the main agent AFTER the fleet-token liveness check above has
           // had a chance to quarantine a proven-dead token -- ordered inside this
           // .then() per PLAN.md GAP 2a, so a fresh process launched by the restart
@@ -504,14 +532,14 @@ export function checkSession(label: string, session: string, isMain: boolean, qu
           // import (matches inbound-probe.ts:318) to avoid a circular module
           // dependency with channel-monitor.ts.
           if (decision.restartMain) {
-            import('./channel-monitor.js').then(({ hardRestartMarveenChannels, lastMainRespawnAt }) => {
+            import('./channel-monitor.js').then(async ({ hardRestartMarveenChannels, lastMainRespawnAt }) => {
               const RESPAWN_GRACE_MS = 15 * 60 * 1000 // mirror channel-monitor.ts's KEEPALIVE_RESPAWN_GRACE_MS
               const now = Date.now()
               if (lastMainRespawnAt() > 0 && now - lastMainRespawnAt() < RESPAWN_GRACE_MS) {
                 logger.info('reauth-healer: main dead-token restart skipped -- within cross-path respawn grace')
                 return
               }
-              const r2 = hardRestartMarveenChannels()
+              const r2 = await hardRestartMarveenChannels()
               logger.warn({ ok: r2.ok }, 'reauth-healer: main dead-token restart triggered')
             }).catch((err) => logger.debug({ err }, 'reauth-healer: main dead-token restart import failed'))
           }
@@ -544,6 +572,51 @@ async function restartFirstRunGatedAgent(name: string, session: string): Promise
   }
 }
 
+// TOKENSWAPRESTART1123 (a): whether a sub-agent runs on the shared fleet token. The rule lives in
+// claude-plan-fleet-wiring.ts (usesFleetToken), which imports this module, so it is loaded lazily when the healer
+// starts; until it has loaded, every agent counts as not fleet-token (the behaviour before this change).
+let fleetTokenRule: ((name: string) => boolean) | null = null
+export function agentUsesFleetTokenNow(name: string): boolean {
+  try { return fleetTokenRule ? fleetTokenRule(name) : false } catch { return false }
+}
+/** Test seam. */
+export function _setFleetTokenRuleForTest(rule: ((name: string) => boolean) | null): void {
+  fleetTokenRule = rule
+}
+
+/**
+ * Load the fleet-token rule (startReauthHealer calls it). Returns whether it loaded; a failed load is logged and keeps
+ * the old behaviour (no fleet-token agent known, so the /login path stays). The importer is a test seam (Geri #3074).
+ */
+export async function loadFleetTokenRule(
+  importer: () => Promise<{ usesFleetToken: (name: string) => boolean }> = () => import('./claude-plan-fleet-wiring.js'),
+): Promise<boolean> {
+  try {
+    const m = await importer()
+    if (typeof m.usesFleetToken !== 'function') throw new Error('usesFleetToken is not a function')
+    fleetTokenRule = m.usesFleetToken
+    return true
+  } catch (err) {
+    logger.warn({ err: err instanceof Error ? err.message : String(err) }, 'reauth-healer: fleet-token rule not loaded; fleet-token agents keep the /login path')
+    return false
+  }
+}
+
+// A fresh process re-reads the fleet token file. --continue keeps the conversation; the wake tells the agent why.
+async function restartFleetTokenAgent(name: string): Promise<void> {
+  if (isRestartInFlight(name)) {
+    logger.info({ name }, 'reauth-healer: managed restart in flight -- skipping the fleet-token restart')
+    return
+  }
+  try {
+    const r = await restartAgentProcess(name, { wake: { reason: 'fleet-token-refresh' } })
+    if (r.ok) logger.warn({ name }, 'reauth-healer: fleet-token sub-agent restarted to pick up the current fleet token')
+    else logger.warn({ name, error: r.error }, 'reauth-healer: fleet-token restart failed')
+  } catch (err) {
+    logger.warn({ err, name }, 'reauth-healer: fleet-token restart threw')
+  }
+}
+
 export function startReauthHealer(): NodeJS.Timeout | null {
   // Production-host only, like the other recovery loops: sending /login keys on
   // a dev box would fight the production host (and there is nothing to heal).
@@ -551,6 +624,8 @@ export function startReauthHealer(): NodeJS.Timeout | null {
     logger.info('reauth-healer disabled (respawn is production-only)')
     return null
   }
+  // TOKENSWAPRESTART1123 (a): the fleet-token rule, loaded lazily (see agentUsesFleetTokenNow).
+  void loadFleetTokenRule()
 
   function sweep(): void {
     const quiet = isQuietHour(localHour(Date.now()))
@@ -561,9 +636,15 @@ export function startReauthHealer(): NodeJS.Timeout | null {
     } catch (err) {
       logger.debug({ err }, 'reauth-healer: main agent check error')
     }
-    for (const name of listAgentNames()) {
+    const names = listAgentNames()
+    // Read run state once at pass start; this synchronous loop keeps the same observation moment.
+    const running = withTmuxBatch(() => new Map(names.map(name => [name, isAgentRunning(name)])))
+    if (tmuxBatchListSessionsFailed()) {
+      // A failed LOCAL batched list-sessions read must not erase every agent's escalation cooldown.
+      logger.warn('reauth-healer: LOCAL batched list-sessions failed -- skipping agent pass')
+    } else for (const name of names) {
       const session = resolveAgentSession(name)
-      if (!isAgentRunning(name)) {
+      if (!running.get(name)) {
         watchState.delete(session)
         quietSuppressed.delete(session)
         continue
