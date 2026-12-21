@@ -55,20 +55,18 @@ Ez a fork két különböző konvenció metszéspontjában él:
 ki élesbe**. Aki csak a `develop`-ot mergeli, majd frissít, azt látja, hogy „nem történt
 semmi" — mert a szerver a `main`-t húzza, ami közben nem mozdult.
 
-A teljes lánc tehát:
+A kiadás sorrendje: feature branch → PR → develop → PR → main → frissítés a GG-hoszton.
 
-```
-feature branch → PR → develop → PR → main → gg-mcp-deploy/deploy/update-marveen.sh --ag main
-```
-
-A GG-hoszton a fenti wrapper a frissítési belépő: visszateszi a verziózott GG settings-overlayt,
-és alapból buildel, majd újraindít. Az upstream `update.sh` önmagában nem kezeli ezt az overlayt
-(ellenőrizve: 2026-10-04, IT-1292). A `--nincs-restart` a buildet is kihagyja. Csak generált
-feladatprompt módosításakor külön, ellenőrzött `--ff-only` frissítés + build + az érintett
-`ensure*` generátor futtatása is elég, ha a futó szolgáltatás memóriában tartott kódja nem
-változik; előtte és utána ellenőrizni kell a settings-overlay és a futó állapot változatlanságát.
-
----
+**Modellválasztó frissítése a GG-hoszton (ellenőrizve 2026-12-21).** A
+`gg-mcp-deploy/deploy/update-marveen.sh` jelenlegi overlaye a régi `claude-opus-5`
+értéket írná a `.claude/settings.json` fájlba. A futó telepítésben ez a kulcs hiányzik,
+a főágens modelljét a `.env`, a háttérfolyamatokét a `store/config-overrides.json`
+adja. Ezt az overlayt ne alkalmazd erre a kiadásra. Tiszta checkoutban ellenőrizd a
+jóváhagyott main commitot, majd `git pull --ff-only origin main` és változatlan
+függőségeknél `npm run build` következik. Ellenőrizd a `dist/.built-commit` értékét,
+a beállítások változatlanságát és az érintett szolgáltatás újraindítása után az
+új modellválasztást. A dashboard választójához a dashboard újraindítása elég.
+Az upstream `update.sh` nem állítja helyre a GG egyedi beállításait.
 
 ## 3. Upstream átvétele
 
