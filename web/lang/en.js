@@ -1886,6 +1886,7 @@ window._i18n.en = {
   'agents.model.fable52':       'Fable 5.2 (newest Fable)',
   'agents.model.fable51':       'Fable 5.1',
   'agents.model.fable5':         'Fable 5',
+  'agents.model.opus56':         'Opus 5.6 (newest Opus)', // GG fork (OPUS56DEFAULT1221)
   'agents.model.opus55_1m':      'Opus 5.5 (1M context, newest Opus)',
   'agents.model.cliUnsupported': 'not launchable by the installed CLI ({v}), needs at least {min}',
   'agents.model.deepseek_v4_pro':   'DeepSeek-V4-Pro (1M context, stronger)',

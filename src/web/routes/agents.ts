@@ -1337,6 +1337,8 @@ export async function tryHandleAgents(ctx: RouteContext, webDir: string): Promis
         { id: 'claude-fable-5-1', label: 'Fable 5.1', minCli: CLAUDE_MODEL_MIN_CLI['claude-fable-5-1'].minCli },
         // Opus 5.5: ONLY the 1M variant (owner decision 2026-09-23). The gate table is keyed on the
         // base id, so the [1m] variant inherits the 2.1.280 minimum -- pinned in picker-cli-gate.test.ts.
+        // GG fork (OPUS56DEFAULT1221): Opus 5.6, the fleet default since 2026-12-21.
+        { id: 'claude-opus-5-6', label: 'Opus 5.6 (legújabb Opus)', minCli: CLAUDE_MODEL_MIN_CLI['claude-opus-5-6'].minCli },
         { id: 'claude-opus-5-5[1m]', label: 'Opus 5.5 (1M kontextus, legújabb Opus)', minCli: CLAUDE_MODEL_MIN_CLI['claude-opus-5-5'].minCli },
         { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5 (legújabb Sonnet)', minCli: CLAUDE_MODEL_MIN_CLI['claude-sonnet-5-5'].minCli },
         { id: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
