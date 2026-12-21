@@ -3,7 +3,9 @@
 
 // Az ajánlott felső tier külön áll a futó install alapmodelljétől:
 // a javaslat kézi döntés, nem runtime- vagy mentett konfiguráció-migráció.
-export const RECOMMENDED_TOP_TIER_MODEL = 'claude-opus-5-5[1m]'
+// GG fork (CLAUDE56SELECTION1221): Opus/Sonnet 5.6, see src/gg/claude-model-line.ts
+import { GG_CURRENT_OPUS_MODEL, GG_CURRENT_SONNET_MODEL } from '../gg/claude-model-line.js'
+export const RECOMMENDED_TOP_TIER_MODEL = GG_CURRENT_OPUS_MODEL
 
 // Human label for the reason texts, derived from the constant so a future
 // model bump rewrites the prose too: 'claude-opus-5[1m]' -> 'Opus 5 (1M)'.
@@ -25,8 +27,10 @@ const TOP_TIER_LABEL = humanModelLabel(TOP_TIER_MODEL)
 export type ModelId =
   | 'claude-haiku-5-5'
   | 'claude-haiku-4-5'
+  | 'claude-sonnet-5-6'
   | 'claude-sonnet-5-5'
   | 'claude-sonnet-5'
+  | 'claude-opus-5-6'
   | 'claude-opus-5-5[1m]'
   | 'claude-opus-5[1m]'
   | 'claude-opus-5'
@@ -120,6 +124,9 @@ const HAIKU_KEYWORDS = [
 
 // Approximate input-token cost in USD per 1M tokens (mid-2026 pricing).
 const MODEL_COST_PER_M: Record<string, number> = {
+  // GG fork (CLAUDE56SELECTION1221): official pricing page, read 2026-12-21. Must stay above the 'claude-opus-5' / 'claude-sonnet-5' prefixes.
+  'claude-opus-5-6': 4,
+  'claude-sonnet-5-6': 2,
   'claude-opus-4-8': 15,
   // Opus 5.5: 4 USD / 1M input, Zara olvasta a RENDERELT hivatalos oldalrol (2026-09-22, OPUS55SELECTOR922).
   'claude-opus-5-5': 4,
@@ -334,8 +341,8 @@ export function classifyPersona(
 
   // Default: Sonnet is the balanced general-purpose choice
   return {
-    suggestedModel: 'claude-sonnet-5-5',
-    reason: 'Általános célú ágens -- Sonnet 5.5 ajánlott (egyensúly minőség és sebesség között).',
+    suggestedModel: GG_CURRENT_SONNET_MODEL, // GG fork (CLAUDE56SELECTION1221)
+    reason: `Általános célú ágens -- ${humanModelLabel(GG_CURRENT_SONNET_MODEL)} ajánlott (egyensúly minőség és sebesség között).`,
     changeAdvised: true, // caller compares to currentModel to decide final changeAdvised
   }
 }
@@ -386,7 +393,7 @@ export function suggestForAgent(
   let suggestedModel: ModelId
   if (totalOpus >= 2) suggestedModel = TOP_TIER_MODEL
   else if (totalHaiku >= 2 && totalOpus === 0) suggestedModel = 'claude-haiku-5-5'
-  else suggestedModel = 'claude-sonnet-5-5'
+  else suggestedModel = GG_CURRENT_SONNET_MODEL // GG fork (CLAUDE56SELECTION1221)
 
   const changeAdvised = normalize(suggestedModel) !== normalize(currentModel)
 

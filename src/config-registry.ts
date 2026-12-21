@@ -336,7 +336,8 @@ export const GG_LEGACY_AGENT_MODELS: readonly string[] = ['claude-opus-5', 'clau
 // as upstream WORKERMODELFAST1109 intends): the upstream choices minus the legacy ids, plus the plain
 // claude-opus-5-5 this install's .env runs (pinned in gg-opus55-default.test.ts).
 // GG fork (OPUS56DEFAULT1221): Opus 5.6 (plain and [1m]) leads the list; the owner made it the fleet default 2026-12-21.
-export const GG_AGENT_MODEL_CHOICES: readonly string[] = ['claude-opus-5-6', 'claude-opus-5-6[1m]', 'claude-opus-5-5', ...AGENT_MODEL_CHOICES.filter((m) => !GG_LEGACY_AGENT_MODELS.includes(m))]
+// GG fork (CLAUDE56SELECTION1221): Sonnet 5.6 joins as the current Sonnet.
+export const GG_AGENT_MODEL_CHOICES: readonly string[] = ['claude-opus-5-6', 'claude-opus-5-6[1m]', 'claude-sonnet-5-6', 'claude-opus-5-5', ...AGENT_MODEL_CHOICES.filter((m) => !GG_LEGACY_AGENT_MODELS.includes(m))]
 
 export const SETTINGS_REGISTRY: SettingDefinition[] = [
   {
