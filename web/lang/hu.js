@@ -739,6 +739,7 @@ window._i18n.hu = {
   'agents.model.fable52':       'Fable 5.2 (legújabb Fable)',
   'agents.model.fable51':       'Fable 5.1',
   'agents.model.fable5':         'Fable 5',
+  'agents.model.opus56':         'Opus 5.6 (legújabb Opus)', // GG fork (OPUS56DEFAULT1221)
   'agents.model.opus55_1m':      'Opus 5.5 (1M kontextus, legújabb Opus)',
   'agents.model.cliUnsupported': 'a telepített CLI ({v}) nem futtatja, legalább {min} kell',
   'agents.model.deepseek_v4_pro':   'DeepSeek-V4-Pro (1M kontextus, erősebb)',
