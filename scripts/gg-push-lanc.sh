@@ -193,7 +193,14 @@ else
   trap 'rm -f "$ASKPASS"' EXIT
   printf '#!/bin/sh\nprintf "%%s\\n" "$GITHUB_TOKEN"\n' > "$ASKPASS"
   chmod 700 "$ASKPASS"
-  gh_exec sh -c "GIT_ASKPASS=$ASKPASS GIT_TERMINAL_PROMPT=0 git -C '$REPO_ROOT' push --quiet https://x-access-token@github.com/$REPO_SLUG.git '$BRANCH:refs/heads/$BRANCH'"
+  # Push by remote NAME when origin is this repo: the pre-push personal-data gate
+  # excludes already-published commits via --remotes=<name>. With a bare URL there is
+  # no such name, so on a new branch it rescans the whole history and blocks.
+  PUSH_TARGET="https://x-access-token@github.com/$REPO_SLUG.git"
+  case "$(git -C "$REPO_ROOT" remote get-url --push origin 2>/dev/null)" in
+    "https://github.com/$REPO_SLUG.git"|"https://github.com/$REPO_SLUG") PUSH_TARGET=origin ;;
+  esac
+  gh_exec sh -c "GIT_ASKPASS=$ASKPASS GIT_TERMINAL_PROMPT=0 git -C '$REPO_ROOT' push --quiet '$PUSH_TARGET' '$BRANCH:refs/heads/$BRANCH'"
   echo "   felment: $BRANCH"
 fi
 
