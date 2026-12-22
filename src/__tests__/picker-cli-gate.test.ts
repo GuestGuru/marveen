@@ -55,7 +55,7 @@ describe('/api/models/available carries the gate', () => {
     expect((body.cli as { version: string }).version).toBe('2.1.110')
     const s = body.claudeSupport as { measured: boolean; unsupported: Array<{ id: string }> }
     expect(s.measured).toBe(true)
-    expect(s.unsupported.map((u) => u.id).sort()).toEqual(['claude-fable-5-1', 'claude-fable-5-2', 'claude-haiku-5-5', 'claude-opus-5-5', 'claude-opus-5-6', 'claude-sonnet-5-5']) // GG fork: + opus-5-6 (OPUS56DEFAULT1221)
+    expect(s.unsupported.map((u) => u.id).sort()).toEqual(['claude-fable-5-1', 'claude-fable-5-2', 'claude-haiku-5-5', 'claude-opus-5-5', 'claude-opus-5-6', 'claude-sonnet-5-5', 'claude-sonnet-5-6']) // GG fork: + opus-5-6 (OPUS56DEFAULT1221), sonnet-5-6 (CLAUDE56SELECTION1221)
     const ids = (body.claude as Array<{ id: string }>).map((m) => m.id)
     for (const id of ['claude-fable-5-2', 'claude-fable-5-1', 'claude-opus-5-5[1m]', 'claude-sonnet-5-5', 'claude-haiku-5-5']) expect(ids).toContain(id)
     // Opus 5.5: ONLY the 1M variant is offered (owner decision 2026-09-23); the plain id is gone from the API too.
@@ -107,7 +107,7 @@ describe('the 1M variant is what the picker offers, and the gate applies the 2.1
     process.env[CLI_VERSION_OVERRIDE_ENV] = '2.1.280'
     const { body } = await getModels()
     // Opus 5.5 is launchable on 2.1.280; only Sonnet 5.5 (min 2.1.283) and Haiku 5.5 (min 2.1.284) remain unsupported there
-    expect((body.claudeSupport as { unsupported: Array<{ id: string }> }).unsupported.map((u) => u.id)).toEqual(['claude-fable-5-2', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5-6']) // GG fork: + opus-5-6 (OPUS56DEFAULT1221)
+    expect((body.claudeSupport as { unsupported: Array<{ id: string }> }).unsupported.map((u) => u.id)).toEqual(['claude-fable-5-2', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5-6', 'claude-sonnet-5-6']) // GG fork: + opus-5-6 (OPUS56DEFAULT1221), sonnet-5-6 (CLAUDE56SELECTION1221)
     expect(await refuseIfCliCannotLaunch('claude-opus-5-5[1m]')).toBeNull()
   })
 })

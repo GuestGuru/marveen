@@ -37,7 +37,7 @@ Jelenleg módosított upstream fájljaink (ezekre számíts konfliktusra): `inst
 `src/web/routes/agents.ts`, `src/web/update-checker.ts`, `scripts/hooks/ledger*.py`,
 `src/web.ts` és `src/web/agent-process.ts` (az `ensure*Section` bekötések) (kiegészítve
 2026-09-30, IT-1178); a `src/web.ts` hook-ágában az `ensureBrainPromotionForFleet` hívás is (2026-10-03, IT-1289,
-lásd `docs/gg-brain-promotion.md`). A `src/web/channel-intake-monitor.ts` `parseIntakeProbe`-ja is (2026-10-11): egy sor, ami a Telegram 5xx/429-et nem tokenhibának veszi, lásd `src/gg/intake-probe-status.ts`. A `src/web/agent-scaffold.ts` `ensureAgentHooks`-a is (2026-12-20, HOOKDEDUPE1220): egy hívás, ami a lemezen álló, teljesen azonos hook-csoportokat összevonja, lásd `src/gg/hook-dedupe.ts`. Az Opus 5.6 modell-felvétel (2026-12-21, OPUS56DEFAULT1221) egy-egy sort tesz a `src/claude-cli-support.ts` táblájába, a `src/web/routes/agents.ts` és a `web/index.html` modellválasztójába, a `web/lang/hu.js`/`en.js`-be, és két elvárt listát bővít a `src/__tests__/picker-cli-gate.test.ts`-ben: ha az upstream felveszi a modellt, a mi soraink törlendők.
+lásd `docs/gg-brain-promotion.md`). A `src/web/channel-intake-monitor.ts` `parseIntakeProbe`-ja is (2026-10-11): egy sor, ami a Telegram 5xx/429-et nem tokenhibának veszi, lásd `src/gg/intake-probe-status.ts`. A `src/web/agent-scaffold.ts` `ensureAgentHooks`-a is (2026-12-20, HOOKDEDUPE1220): egy hívás, ami a lemezen álló, teljesen azonos hook-csoportokat összevonja, lásd `src/gg/hook-dedupe.ts`. Az Opus 5.6 modell-felvétel (2026-12-21, OPUS56DEFAULT1221) egy-egy sort tesz a `src/claude-cli-support.ts` táblájába, a `src/web/routes/agents.ts` és a `web/index.html` modellválasztójába, a `web/lang/hu.js`/`en.js`-be, és két elvárt listát bővít a `src/__tests__/picker-cli-gate.test.ts`-ben: ha az upstream felveszi a modellt, a mi soraink törlendők. A Sonnet 5.6 és az új kiválasztás (2026-12-21, CLAUDE56SELECTION1221) ugyanezeket a fájlokat érinti, továbbá a `src/web/agent-config.ts` választási aliasait, a `src/web/model-suggest.ts` ajánlását és a `web/app.js` ártábláját; a két aktuális modell egy helyen áll: `src/gg/claude-model-line.ts`.
 
 ---
 
@@ -55,20 +55,18 @@ Ez a fork két különböző konvenció metszéspontjában él:
 ki élesbe**. Aki csak a `develop`-ot mergeli, majd frissít, azt látja, hogy „nem történt
 semmi" — mert a szerver a `main`-t húzza, ami közben nem mozdult.
 
-A teljes lánc tehát:
+A kiadás sorrendje: feature branch → PR → develop → PR → main → frissítés a GG-hoszton.
 
-```
-feature branch → PR → develop → PR → main → gg-mcp-deploy/deploy/update-marveen.sh --ag main
-```
-
-A GG-hoszton a fenti wrapper a frissítési belépő: visszateszi a verziózott GG settings-overlayt,
-és alapból buildel, majd újraindít. Az upstream `update.sh` önmagában nem kezeli ezt az overlayt
-(ellenőrizve: 2026-10-04, IT-1292). A `--nincs-restart` a buildet is kihagyja. Csak generált
-feladatprompt módosításakor külön, ellenőrzött `--ff-only` frissítés + build + az érintett
-`ensure*` generátor futtatása is elég, ha a futó szolgáltatás memóriában tartott kódja nem
-változik; előtte és utána ellenőrizni kell a settings-overlay és a futó állapot változatlanságát.
-
----
+**Modellválasztó frissítése a GG-hoszton (ellenőrizve 2026-12-21).** A
+`gg-mcp-deploy/deploy/update-marveen.sh` jelenlegi overlaye a régi `claude-opus-5`
+értéket írná a `.claude/settings.json` fájlba. A futó telepítésben ez a kulcs hiányzik,
+a főágens modelljét a `.env`, a háttérfolyamatokét a `store/config-overrides.json`
+adja. Ezt az overlayt ne alkalmazd erre a kiadásra. Tiszta checkoutban ellenőrizd a
+jóváhagyott main commitot, majd `git pull --ff-only origin main` és változatlan
+függőségeknél `npm run build` következik. Ellenőrizd a `dist/.built-commit` értékét,
+a beállítások változatlanságát és az érintett szolgáltatás újraindítása után az
+új modellválasztást. A dashboard választójához a dashboard újraindítása elég.
+Az upstream `update.sh` nem állítja helyre a GG egyedi beállításait.
 
 ## 3. Upstream átvétele
 

@@ -31,6 +31,9 @@ import {
   VOICE_SPEED_DEFAULT, VOICE_SPEED_MIN, VOICE_SPEED_MAX,
 } from './voice-style.js'
 
+// GG fork (CLAUDE56SELECTION1221): the current Opus/Sonnet for new picks, see src/gg/claude-model-line.ts
+import { GG_CURRENT_OPUS_MODEL, GG_CURRENT_SONNET_MODEL, GG_PINNED_56_ALIASES } from '../gg/claude-model-line.js'
+
 export const AGENTS_BASE_DIR = join(PROJECT_ROOT, 'agents')
 
 // Install-wide default (DEFAULT_AGENT_MODEL: config-overrides.json > .env >
@@ -56,6 +59,7 @@ export const MODEL_ALIASES: Record<string, string> = {
   'fable5': 'claude-fable-5',
   'fable-5-2': 'claude-fable-5-2',
   'fable52': 'claude-fable-5-2',
+  ...GG_PINNED_56_ALIASES, // GG fork (CLAUDE56SELECTION1221)
   'inherit': DEFAULT_MODEL,
 }
 
@@ -63,10 +67,10 @@ export const MODEL_ALIASES: Record<string, string> = {
 // továbbra is a korábbi MODEL_ALIASES táblát használja, csendes migráció nélkül.
 export const SELECTION_MODEL_ALIASES: Record<string, string> = {
   ...MODEL_ALIASES,
-  opus: 'claude-opus-5-5[1m]',
+  opus: GG_CURRENT_OPUS_MODEL, // GG fork (CLAUDE56SELECTION1221)
   'opus-5-5': 'claude-opus-5-5[1m]',
   opus55: 'claude-opus-5-5[1m]',
-  sonnet: 'claude-sonnet-5-5',
+  sonnet: GG_CURRENT_SONNET_MODEL, // GG fork (CLAUDE56SELECTION1221)
   haiku: 'claude-haiku-5-5',
   'haiku-5-5': 'claude-haiku-5-5',
   haiku55: 'claude-haiku-5-5',

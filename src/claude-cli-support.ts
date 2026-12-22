@@ -56,6 +56,11 @@ export const CLAUDE_MODEL_MIN_CLI: Readonly<Record<string, ClaudeModelCliRequire
     minCli: '2.1.353',
     measured: '2.1.353 -> OK for both claude-opus-5-6 and claude-opus-5-6[1m] (claude -p, empty CLAUDE_CONFIG_DIR + fleet token, is_error false, modelUsage key = the requested id; main host, 2026-12-21 21:2x CET); lower versions NOT measured, so they count as unsupported',
   },
+  // GG fork (CLAUDE56SELECTION1221): Sonnet 5.6, released 2026-12-21.
+  'claude-sonnet-5-6': {
+    minCli: '2.1.354',
+    measured: '2.1.354 -> OK for claude-sonnet-5-6 (claude -p, no tools, empty directory, subscription login, is_error false, stop_reason end_turn, modelUsage key = the requested id, contextWindow 1000000; gg-mb, 2026-12-21); lower versions NOT measured, so they count as unsupported',
+  },
   'claude-opus-5-5': {
     minCli: '2.1.280',
     measured: '2.1.110 and 2.1.278 -> 400 unrecognized_model; 2.1.280 -> OK for both claude-opus-5-5 and claude-opus-5-5[1m] (owner Mac, 2026-09-22)',

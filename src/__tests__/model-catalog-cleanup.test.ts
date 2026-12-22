@@ -18,10 +18,10 @@ import { loadOpenRouterCatalog, resolveOpenRouterModel, openRouterModelWarning }
 afterAll(() => rmSync(join(process.cwd(), '.offline-model-catalog-store'), { recursive: true, force: true }))
 
 describe('IT-1569 modellkatalógus kompatibilitás', () => {
-  it('csak az új kiválasztás rövid aliasai térnek át 5.5-re', () => {
+  it('csak az új kiválasztás rövid aliasai térnek át az aktuális modellre', () => {
     for (const [alias, previous, selected] of [
-      ['opus', 'claude-opus-5[1m]', 'claude-opus-5-5[1m]'],
-      ['sonnet', 'claude-sonnet-5', 'claude-sonnet-5-5'],
+      ['opus', 'claude-opus-5[1m]', 'claude-opus-5-6'],
+      ['sonnet', 'claude-sonnet-5', 'claude-sonnet-5-6'],
       ['haiku', 'claude-haiku-4-5', 'claude-haiku-5-5'] /* v1.56: upstream's haiku alias is the undated claude-haiku-4-5 */,
     ]) {
       expect(resolveModelId(alias)).toBe(previous)
@@ -59,9 +59,9 @@ describe('IT-1569 modellkatalógus kompatibilitás', () => {
     expect(def.valueSet).toContain('claude-haiku-5-5')
   })
 
-  it('az ajánló 5.5-öt javasol, de a kapott aktuális modellt megőrzi', () => {
-    expect(classifyPersona('senior architect koordinál komplex multi-agent').suggestedModel).toBe('claude-opus-5-5[1m]')
-    expect(classifyPersona('általános asszisztens').suggestedModel).toBe('claude-sonnet-5-5')
+  it('az ajánló az aktuális modellt javasolja, de a kapott aktuális modellt megőrzi', () => {
+    expect(classifyPersona('senior architect koordinál komplex multi-agent').suggestedModel).toBe('claude-opus-5-6')
+    expect(classifyPersona('általános asszisztens').suggestedModel).toBe('claude-sonnet-5-6')
     expect(classifyPersona('sport, edzés, futás, kerékpár').suggestedModel).toBe('claude-haiku-5-5')
     const result = suggestForAgent('old', 'claude-opus-5[1m]', 'architect komplex multi-agent')
     expect(result.currentModel).toBe('claude-opus-5[1m]')

@@ -76,7 +76,7 @@ Szándékos fork-eltérések, amiket a merge megtartott:
   (IT-1569); plusz a csupasz `claude-opus-5-5` (a GG `.env` ezt futtatja). Az új upstream
   `claude-haiku-4-5` alias választható maradt. A `MARVEEN_WORKER_MODEL_FAST` az upstream listát kapja.
 - `src/web/model-suggest.ts`, a `/api/models/available` Claude-listája és a `web/index.html`: a GG
-  IT-1569 marad (Haiku 5.5 / Sonnet 5.5 ajánlás, a Haiku 4.5 nem kínált opció).
+  IT-1569 marad (Haiku 5.5 / Sonnet 5.6 / Opus 5.6 ajánlás 2026-12-21 óta, a Haiku 4.5 nem kínált opció).
 - `src/memory.ts`: a napi napló bemenete a GG `getDigestInputMemories` (chat_id ÉS agent_id, #1225),
   nem az upstream MEMCHATID1123 teljes-tár olvasása. **Nyitott kérdés:** az upstream indoklása
   szerint a chat_id-szűrő elrejtheti az eltérő chat id-vel írt sorokat (az API és a napló az

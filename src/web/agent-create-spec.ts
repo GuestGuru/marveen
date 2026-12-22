@@ -21,7 +21,7 @@
 //   - an invite: the consumer issues it after the channel; its link is shown only on the owner's dashboard.
 // Version 1 requests stay accepted exactly as before; a version-2 field in a version-1 request is an unknown field.
 import { createHash } from 'node:crypto'
-import { resolveModelId } from './agent-config.js'
+import { resolveModelId, resolveSelectedModelId } from './agent-config.js'
 import { sanitizeAgentName } from './sanitize.js'
 import { resolveProfileTemplate } from './profiles.js'
 import { getSecret } from './vault.js'
@@ -217,7 +217,8 @@ export async function canonicalAgentSpec(body: unknown, opts: { vaultReadable?: 
   const name = sanitizeAgentName(displayName)
   const description = (body.description as string)
   const rawModel = typeof body.model === 'string' ? body.model : ''
-  const model = resolveModelId(rawModel || await launchableInstallDefault('agent-create', { fresh: true }))
+  // GG fork: új kérésnél ugyanazt a modellt mutassuk jóváhagyásra, mint közvetlen létrehozáskor.
+  const model = rawModel ? resolveSelectedModelId(rawModel) : resolveModelId(await launchableInstallDefault('agent-create', { fresh: true }))
   const profile = (typeof body.profile === 'string' ? body.profile : 'default').trim() || 'default'
   const customProvider = typeof body.customProvider === 'string' && body.customProvider.trim() ? body.customProvider.trim() : null
   // the same refusals, in the same order, that the create itself answers (agent-create.ts)
