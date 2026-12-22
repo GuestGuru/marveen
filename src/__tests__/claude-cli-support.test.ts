@@ -47,10 +47,11 @@ describe('the table and the gate', () => {
     expect(isModelUnsupportedByCli('claude-opus-5-5', '2.1.278')).toBe(true)
     // on 2.1.280 only Sonnet 5.5 (measured good from 2.1.283) and Haiku 5.5 (from 2.1.284) are still unsupported
     // ... and Fable 5.2 (measured good from 2.1.319) is unsupported on all three
-    expect(claudeSupportForCli('2.1.280').unsupported.map((u) => u.id)).toEqual(['claude-fable-5-2', 'claude-sonnet-5-5', 'claude-haiku-5-5'])
-    expect(claudeSupportForCli('2.1.283').unsupported.map((u) => u.id)).toEqual(['claude-fable-5-2', 'claude-haiku-5-5'])
-    expect(claudeSupportForCli('2.1.284').unsupported.map((u) => u.id)).toEqual(['claude-fable-5-2'])
-    expect(claudeSupportForCli('2.1.319').unsupported).toEqual([])
+    expect(claudeSupportForCli('2.1.280').unsupported.map((u) => u.id)).toEqual(['claude-fable-5-2', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5-6', 'claude-sonnet-5-6']) // GG fork: + the 5.6 pair
+    expect(claudeSupportForCli('2.1.283').unsupported.map((u) => u.id)).toEqual(['claude-fable-5-2', 'claude-haiku-5-5', 'claude-opus-5-6', 'claude-sonnet-5-6'])
+    expect(claudeSupportForCli('2.1.284').unsupported.map((u) => u.id)).toEqual(['claude-fable-5-2', 'claude-opus-5-6', 'claude-sonnet-5-6'])
+    expect(claudeSupportForCli('2.1.319').unsupported.map((u) => u.id)).toEqual(['claude-opus-5-6', 'claude-sonnet-5-6'])
+    expect(claudeSupportForCli('2.1.354').unsupported).toEqual([])
   })
   it('Sonnet 5.5 needs 2.1.283, the lowest version measured to launch it (SONNET55SELECTOR928)', () => {
     expect(isModelUnsupportedByCli('claude-sonnet-5-5', '2.1.282')).toBe(true)
@@ -81,10 +82,10 @@ describe('the table and the gate', () => {
     expect(s.unsupported).toEqual([])
     expect(isModelUnsupportedByCli('claude-opus-5-5', null)).toBe(false)
   })
-  it('measured 2.1.110 lists exactly the five table entries with their minimums', () => {
+  it('measured 2.1.110 lists exactly the table entries with their minimums', () => {
     const s = claudeSupportForCli('2.1.110')
     expect(s.measured).toBe(true)
-    expect(s.unsupported.map((u) => u.id).sort()).toEqual(['claude-fable-5-1', 'claude-fable-5-2', 'claude-haiku-5-5', 'claude-opus-5-5', 'claude-sonnet-5-5'])
+    expect(s.unsupported.map((u) => u.id).sort()).toEqual(['claude-fable-5-1', 'claude-fable-5-2', 'claude-haiku-5-5', 'claude-opus-5-5', 'claude-opus-5-6', 'claude-sonnet-5-5', 'claude-sonnet-5-6']) // GG fork: + the 5.6 pair
   })
   it('every table entry names its measurement, so the next reader can re-measure', () => {
     for (const [id, req] of Object.entries(CLAUDE_MODEL_MIN_CLI)) {

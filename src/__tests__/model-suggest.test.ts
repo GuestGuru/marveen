@@ -26,7 +26,7 @@ describe('classifyPersona', () => {
   it('suggests Sonnet as default for a general backend dev', () => {
     const text = 'Senior backend fejlesztő vagy. REST API, adatbázis, integrációk, tesztelés.'
     const result = classifyPersona(text)
-    expect(result.suggestedModel).toBe('claude-sonnet-5-5')
+    expect(result.suggestedModel).toBe('claude-sonnet-5-6')
   })
 
   it('overrides to Opus when contextTokens > 150k regardless of persona', () => {
@@ -40,14 +40,14 @@ describe('classifyPersona', () => {
     const text = 'Általános asszisztens. Edzés az egyik feladat.'
     const result = classifyPersona(text)
     // Only 1 haiku keyword hit -- should fall back to Sonnet
-    expect(result.suggestedModel).toBe('claude-sonnet-5-5')
+    expect(result.suggestedModel).toBe('claude-sonnet-5-6')
   })
 })
 
 describe('suggestForAgent -- base (no signals)', () => {
   it('sets changeAdvised=false when current model matches suggestion', () => {
     const text = 'Senior backend fejlesztő, REST API, adatbázis.'
-    const result = suggestForAgent('zack', 'claude-sonnet-5-5', text)
+    const result = suggestForAgent('zack', 'claude-sonnet-5-6', text)
     expect(result.changeAdvised).toBe(false)
     expect(result.agent).toBe('zack')
   })
@@ -61,9 +61,9 @@ describe('suggestForAgent -- base (no signals)', () => {
 
   it('normalises [1m] suffix for comparison', () => {
     const text = 'IT architekt. Komplex elosztott rendszerterv, mikroszolgáltatás, stratégiai döntések.'
-    // Plain opus-5-5 vs the suggested opus-5-5[1m]: same family after normalize(),
+    // opus-5-6[1m] vs the suggested plain opus-5-6 (GG fork, CLAUDE56SELECTION1221): same family after normalize(),
     // so no change is advised -- the suffix alone must not trigger churn.
-    const result = suggestForAgent('rick', 'claude-opus-5-5', text)
+    const result = suggestForAgent('rick', 'claude-opus-5-6[1m]', text)
     expect(result.changeAdvised).toBe(false)
   })
 
@@ -83,7 +83,7 @@ describe('suggestForAgent -- AgentSignals thresholds', () => {
     const result = suggestForAgent('x', 'claude-sonnet-5-5', neutralPersona, 0, {
       contextAvgPerCall: CONTEXT_PER_CALL_HIGH + 50_000,
     })
-    expect(result.suggestedModel).toBe('claude-sonnet-5-5')
+    expect(result.suggestedModel).toBe('claude-sonnet-5-6')
   })
 
   it('contextAvgPerCall above HIGH + mcpServerCount >= 4 pushes to Opus (2 signal hits)', () => {
@@ -107,7 +107,7 @@ describe('suggestForAgent -- AgentSignals thresholds', () => {
     const result = suggestForAgent('x', 'claude-sonnet-5-5', neutralPersona, 0, {
       scheduledFreqPerDay: 96,
     })
-    expect(result.suggestedModel).toBe('claude-sonnet-5-5')
+    expect(result.suggestedModel).toBe('claude-sonnet-5-6')
   })
 
   it('scheduledFreqPerDay >= 10 + haiku persona keywords pushes to Haiku', () => {
@@ -143,21 +143,21 @@ describe('suggestForAgent -- AgentSignals thresholds', () => {
     const result = suggestForAgent('x', 'claude-sonnet-5-5', neutralPersona, 0, {
       mcpServerCount: 3,
     })
-    expect(result.suggestedModel).toBe('claude-sonnet-5-5')
+    expect(result.suggestedModel).toBe('claude-sonnet-5-6')
   })
 
   it('kanbanUrgentCount below threshold (1) does not add opus signal point', () => {
     const result = suggestForAgent('x', 'claude-sonnet-5-5', neutralPersona, 0, {
       kanbanUrgentCount: 1,
     })
-    expect(result.suggestedModel).toBe('claude-sonnet-5-5')
+    expect(result.suggestedModel).toBe('claude-sonnet-5-6')
   })
 
   it('contextAvgPerCall exactly at the HIGH threshold does not trigger (strictly greater)', () => {
     const result = suggestForAgent('x', 'claude-sonnet-5-5', neutralPersona, 0, {
       contextAvgPerCall: CONTEXT_PER_CALL_HIGH,
     })
-    expect(result.suggestedModel).toBe('claude-sonnet-5-5')
+    expect(result.suggestedModel).toBe('claude-sonnet-5-6')
   })
 })
 
@@ -217,8 +217,8 @@ describe('suggestForAgent -- reason structure (6 sections)', () => {
 // endpoint before the fix: 8 of 10 agents were suggested 4.8, 7 of them with
 // changeAdvised, 5 of those running Opus 5; after: 0 of 10).
 describe('MODELSUGGEST807 -- top tier is an explicit recommendation', () => {
-  it('the recommendation is Opus 5.5 (1M)', () => {
-    expect(RECOMMENDED_TOP_TIER_MODEL).toBe('claude-opus-5-5[1m]')
+  it('the recommendation is Opus 5.6 (GG fork, CLAUDE56SELECTION1221)', () => {
+    expect(RECOMMENDED_TOP_TIER_MODEL).toBe('claude-opus-5-6')
   })
 
   it('an agent already ON the recommended top tier is never advised to change tier upward', () => {
@@ -298,7 +298,7 @@ describe('suggestForAgent -- per-call context signal (MODELSUGGESTCACHE917)', ()
       contextAvgPerCall: 12_000,
       kanbanUrgentCount: 3,
     })
-    expect(result.suggestedModel).toBe('claude-sonnet-5-5')
+    expect(result.suggestedModel).toBe('claude-sonnet-5-6')
     expect(result.reason).not.toMatch(/nagy átlagos kontextus/)
   })
 

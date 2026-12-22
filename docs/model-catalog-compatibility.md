@@ -1,11 +1,11 @@
 # Modellkatalógus és korábbi konfigurációk
 
-Az új modellválasztás és ajánlás a Claude Opus/Sonnet/Haiku 5.5 vonalát kínálja. Ez nem migráció: a `DISTRIBUTION_DEFAULT_AGENT_MODEL`, az install konfigurációból származó `DEFAULT_AGENT_MODEL`, a már mentett agentmodellek és az OpenRouter AUTO feloldása változatlan.
+Az új modellválasztás és ajánlás a Claude Opus 5.6, Sonnet 5.6 és Haiku 5.5 modellt kínálja (2026-12-21 óta; előtte mindhárom 5.5 volt). Ez nem migráció: a `DISTRIBUTION_DEFAULT_AGENT_MODEL`, az install konfigurációból származó `DEFAULT_AGENT_MODEL`, a már mentett agentmodellek és az OpenRouter AUTO feloldása változatlan.
 
 ## Aliasok
 
 - `resolveModelId` a mentett konfigurációk és a profilok kompatibilitási feloldója. A korábbi `opus`, `sonnet`, `haiku` aliasok eredeti modellje marad.
-- `resolveSelectedModelId` az új agent létrehozásának explicit választását oldja fel. `opus` → `claude-opus-5-5[1m]`, `sonnet` → `claude-sonnet-5-5`, `haiku` → `claude-haiku-5-5`.
+- `resolveSelectedModelId` az új agent létrehozásának explicit választását oldja fel közvetlenül és jóváhagyási kérésben is (`src/web/agent-create-spec.ts`). `opus` → `claude-opus-5-6`, `sonnet` → `claude-sonnet-5-6` (forrás: `src/gg/claude-model-line.ts`), `haiku` → `claude-haiku-5-5`.
 - A teljes modellazonosító és a verziót név szerint rögzítő korábbi alias változatlanul megy át. Az `inherit` továbbra is az install tényleges alapmodelljét jelenti.
 - Az agent szerkesztése és az alacsonyabb szintű `writeAgentModel` a megadott értéket tárolja. Korábbi érték visszamentése nem értelmezhető automatikus modellváltásként.
 

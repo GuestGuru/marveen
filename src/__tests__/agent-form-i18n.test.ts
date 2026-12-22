@@ -177,7 +177,7 @@ describe('the CLI gate follows a language applied after the models answer', () =
   it('a gated option drawn on the hu fallback is relabelled in English when the gate runs again', () => {
     const { sel, window, gate } = setup()
     gate(GATED)
-    expect(sel.options[1].textContent).toContain('legújabb Opus')
+    expect(sel.options[1].textContent).toContain('1M kontextus') // GG fork (CLAUDE56SELECTION1221): 5.5 is no longer labelled newest
     window._lang = 'en'
     // What renderStaticI18n does: the data-i18n sweep resets the text, then the gate runs from the cache.
     sel.options[1].textContent = EN['agents.model.opus55_1m']

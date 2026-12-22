@@ -740,7 +740,7 @@ window._i18n.hu = {
   'agents.model.fable51':       'Fable 5.1',
   'agents.model.fable5':         'Fable 5',
   'agents.model.opus56':         'Opus 5.6 (legújabb Opus)', // GG fork (OPUS56DEFAULT1221)
-  'agents.model.opus55_1m':      'Opus 5.5 (1M kontextus, legújabb Opus)',
+  'agents.model.opus55_1m':      'Opus 5.5 (1M kontextus)', // GG fork (CLAUDE56SELECTION1221)
   'agents.model.cliUnsupported': 'a telepített CLI ({v}) nem futtatja, legalább {min} kell',
   'agents.model.deepseek_v4_pro':   'DeepSeek-V4-Pro (1M kontextus, erősebb)',
   'agents.model.deepseek_v4_flash': 'DeepSeek-V4-Flash (1M kontextus, gyorsabb/olcsóbb)',
@@ -749,7 +749,8 @@ window._i18n.hu = {
   'agents.model.cliUnmeasured':  'A telepített Claude Code verziója nem mérhető ({err}), a lista nem szűrt: egy régebbi CLI-n nem minden modell indul el.',
   'agents.model.opus5':          'Opus 5',
   'agents.model.opus48':         'Opus 4.8 (1M kontextus, alapértelmezett)',
-  'agents.model.sonnet55':       'Sonnet 5.5 (legújabb Sonnet, gyors és olcsóbb)',
+  'agents.model.sonnet56':       'Sonnet 5.6 (legújabb Sonnet, gyors és olcsóbb)', // GG fork (CLAUDE56SELECTION1221)
+  'agents.model.sonnet55':       'Sonnet 5.5 (gyors és olcsóbb)', // GG fork (CLAUDE56SELECTION1221)
   'agents.model.sonnet5':        'Sonnet 5 (Opus-közeli)',
   'agents.model.sonnet46':       'Sonnet 4.6 (gyors és okos)',
   'agents.model.haiku55':        'Haiku 5.5 (legújabb Haiku, leggyorsabb)',

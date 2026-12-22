@@ -110,7 +110,7 @@ describe('every default launch path is wired to the guard', () => {
     expect(src).toContain("rawModel || (engineConfig.engine === 'codex' ? DEFAULT_MODEL : await launchableInstallDefault('agent-create', { fresh: true }))")
     expect(src).not.toMatch(/rawModel \|\| DEFAULT_MODEL/)
     const spec = readFileSync(join(SRC, 'web', 'agent-create-spec.ts'), 'utf-8')
-    expect(spec).toContain("rawModel || await launchableInstallDefault('agent-create', { fresh: true })")
+    expect(spec).toContain("rawModel ? resolveSelectedModelId(rawModel) : resolveModelId(await launchableInstallDefault('agent-create', { fresh: true }))")
     expect(spec).not.toMatch(/rawModel \|\| DEFAULT_MODEL/)
   })
   it('main respawn: the distribution-default layer is guarded', () => {
